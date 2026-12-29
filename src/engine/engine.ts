@@ -3837,13 +3837,27 @@ export class LiveEngine {
 }
 
 function cloneViewState(s: ViewState): ViewState {
-  // wavePlan（303 生成后不可变）、banPool、covenantAttribution 与 predictedLayers 浅共享，避免高频步骤重复序列化。
-  const { wavePlan, banPool, covenantAttribution, predictedLayers, ...rest } = s;
+  // wavePlan（303 生成后不可变）、banPool、covenantAttribution、predictedLayers 与已定格的历史协防回合浅共享，避免高频步骤重复序列化。
+  const { wavePlan, banPool, covenantAttribution, predictedLayers, assistances, assistance, ...rest } = s;
   const copy = clone(rest) as ViewState;
   copy.wavePlan = wavePlan;
   copy.banPool = banPool;
   copy.covenantAttribution = covenantAttribution;
   copy.predictedLayers = predictedLayers;
+  let activeAssistCopy: ViewState['assistance'] = null;
+  if (Array.isArray(assistances) && assistances.length) {
+    copy.assistances = assistances.map((a) => {
+      if (a === assistance || a.status === 'live') {
+        const cloned = clone(a);
+        if (a === assistance) activeAssistCopy = cloned;
+        return cloned;
+      }
+      return a;
+    });
+  } else {
+    copy.assistances = [];
+  }
+  copy.assistance = assistance ? (activeAssistCopy ?? clone(assistance)) : null;
   return copy;
 }
 

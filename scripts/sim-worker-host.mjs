@@ -19,8 +19,9 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
-import { createBossProbe } from './boss-probe.mjs';
-import { activateVersion, runBossPrediction } from './sim-boss.mjs';
+import { createBossProbe, mergeBossProbeRows } from './boss-probe.mjs';
+import { activateVersion, mergeBossSeedResults, runBossPrediction } from './sim-boss.mjs';
+import { runDiagnose } from './sim-diagnose.mjs';
 import {
   resolveSpRoot,
   versionToSpId,
@@ -72,10 +73,15 @@ const { buildSpecFromSnapshot } = builder;
 const QUIET_LOGGER = { info() {}, warn() {}, error() {}, debug() {} };
 
 const poolSize = reqWorkers > 0
-  ? Math.max(1, Math.min(12, reqWorkers))
-  : Math.min(6, Math.max(2, (os.availableParallelism?.() || 4) - 2));
+  ? Math.max(1, Math.min(24, reqWorkers))
+  : Math.min(12, Math.max(4, (os.availableParallelism?.() || 4) - 4));
 
-/** 按赛季版本懒加载缓存：{ raw, ds, pool, gds: Map<modeId, GameData> } */
+// 供 sim-fast-worker.mjs 读取 Stronghold-Protocol 根目录（worker_threads 会剥离 fileURL query）
+process.env.AK_SIM_SP_ROOT = spRoot;
+const FAST_WORKER_URL = new URL('./sim-fast-worker.mjs', import.meta.url);
+const USE_FAST_WORKER = process.env.AK_DISABLE_FAST_WORKER !== '1' && fs.existsSync(fileURLToPath(FAST_WORKER_URL));
+
+/** 按赛季版本懒加载缓存：{ raw, ds, pool, gds: Map<modeId, GameData>, warmed: boolean } */
 const versionCtx = new Map();
 /** 运行中的请求：{ handles: Array<{ cancel }>, cancelled: boolean } */
 const activeJobs = new Map();
@@ -85,10 +91,34 @@ function getVersionContext(spVersion) {
   if (ctx) return ctx;
   const raw = getVersionData(spVersion);
   const ds = new DataSource(raw, null);
-  const pool = new SimulationPool({ data: raw, size: poolSize, maxQueue: 256, timeoutMs: 45000 });
-  ctx = { spVersion, raw, ds, pool, gds: new Map() };
+  const poolOpts = {
+    data: raw,
+    size: poolSize,
+    maxQueue: Math.max(256, poolSize * 32),
+    timeoutMs: 45000,
+    ...(USE_FAST_WORKER ? { workerUrl: FAST_WORKER_URL } : {}),
+  };
+  const pool = new SimulationPool(poolOpts);
+  ctx = { spVersion, raw, ds, pool, gds: new Map(), warmed: false };
   versionCtx.set(spVersion, ctx);
   return ctx;
+}
+
+async function handleWarmup(msg) {
+  try {
+    const spVersion = versionToSpId(msg.gameVersion || 'V3_1_1');
+    const ctx = getVersionContext(spVersion);
+    if (ctx.warmed) return;
+    ctx.warmed = true;
+    if (!USE_FAST_WORKER) return;
+    const handles = [];
+    for (let i = 0; i < poolSize; i++) {
+      handles.push(ctx.pool.submit('warmup', {}, { priority: -10 }));
+    }
+    await Promise.allSettled(handles.map((h) => h.promise));
+  } catch {
+    /* 预热失败不影响后续正常推演 */
+  }
 }
 
 function triggerLabelOf(effectKey) {
@@ -233,7 +263,46 @@ function pickSwitchBenchOp(battle, ps, unit, switchBondIds, chessMap, ds) {
  *     授予型特质（华法琳按受授干员实际加成算上限、荒芜拉普兰德★汇总全体叙拉古）、
  *     佩佩身后一格（b-4）与耀骑士临光换人单次上限，以及 999 满层余量截断。
  */
+const UNSTABLE_CAP_CACHE_LIMIT = 32;
+const unstableCapCache = new Map();
+
+function unstableCapCacheKey(spec, playerId, ctx) {
+  const pSpec = (spec?.players || []).find((p) => p && (p.playerId === playerId || p.id === playerId)) || spec?.players?.[0];
+  if (!pSpec) return '';
+  return JSON.stringify([
+    ctx.spVersion,
+    playerId,
+    spec.round,
+    spec.stageId,
+    pSpec.bandId,
+    pSpec.commandEffectId,
+    pSpec.commandMarks,
+    pSpec.bonds,
+    pSpec.units,
+    pSpec.bench,
+  ]);
+}
+
 function computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid) {
+  const cacheKey = unstableCapCacheKey(spec, playerId, ctx);
+  if (cacheKey && unstableCapCache.has(cacheKey)) {
+    const hit = unstableCapCache.get(cacheKey);
+    unstableCapCache.delete(cacheKey);
+    unstableCapCache.set(cacheKey, hit);
+    return hit;
+  }
+  const out = computeUnstableOperatorCapsUncached(spec, playerId, ctx, unitMetaByUid);
+  if (cacheKey) {
+    unstableCapCache.set(cacheKey, out);
+    if (unstableCapCache.size > UNSTABLE_CAP_CACHE_LIMIT) {
+      const oldest = unstableCapCache.keys().next();
+      if (!oldest.done) unstableCapCache.delete(oldest.value);
+    }
+  }
+  return out;
+}
+
+function computeUnstableOperatorCapsUncached(spec, playerId, ctx, unitMetaByUid) {
   const out = new Map();
   const pSpec = (spec?.players || []).find((p) => p && (p.playerId === playerId || p.id === playerId)) || spec?.players?.[0];
   if (!pSpec) return out;
@@ -847,620 +916,44 @@ function missedKill(b, pp, unspawned, spawns) {
   });
 }
 
-const CONTROL_LABELS = Object.freeze({ stun: '晕眩', freeze: '冻结', sleep: '沉睡' });
-
-/**
- * 低伤基线模拟：把敌方伤害压低并阻断敌方致死，消除早死带来的幸存者偏差，
- * 识别真正的「重要输出（coreDps）」，同时统计全员存活时的基线漏怪情况。
- */
-function runLowDamageBaseline(seedSpec, ctx, playerId) {
-  const base = createBattleFromSpec(seedSpec, ctx.ds, { recordEvents: false, logger: QUIET_LOGGER });
-  const own = (u) => u?.kind === 'op' && u.ownerId === playerId;
-  const leakedByKey = new Map();
-  let totalLeaks = 0;
-  base.on('hpDamage', (hctx) => {
-    if (own(hctx.target) && hctx.source?.side !== 'ally') {
-      hctx.amount = Math.min(hctx.amount, 1);
-    }
-  });
-  base.on('fatal', (fctx) => {
-    if (own(fctx.unit) && fctx.source?.side !== 'ally') {
-      fctx.prevented = true;
-      fctx.unit.hp = Math.max(1, Math.round(fctx.unit.s.maxHp * 0.5));
-    }
-  });
-  base.on('enemyLeak', ({ enemy: e }) => {
-    if (!e.counted) return;
-    totalLeaks++;
-    const k = e.defId || e.name;
-    leakedByKey.set(k, (leakedByKey.get(k) || 0) + 1);
-  });
-  base.runToEnd();
-
-  const dmgByUid = new Map();
-  for (const u of base.allyUnits || []) {
-    if (u.ownerId !== playerId) continue;
-    const owner = u.kind === 'op' ? u : (u.ownerUnit?.kind === 'op' ? u.ownerUnit : null);
-    if (!owner || owner.uid == null) continue;
-    const d = u.stats?.dmg || 0;
-    if (d > 0) dmgByUid.set(owner.uid, (dmgByUid.get(owner.uid) || 0) + d);
-  }
-  const totalDmg = [...dmgByUid.values()].reduce((a, b) => a + b, 0);
-  const ranked = [...dmgByUid.entries()].sort((a, b) => b[1] - a[1]);
-  const coreDpsUids = new Set();
-  for (let i = 0; i < ranked.length; i++) {
-    const [uid, dmg] = ranked[i];
-    const share = totalDmg > 0 ? dmg / totalDmg : 0;
-    if (share >= 0.18 || (i < 2 && share >= 0.12)) coreDpsUids.add(uid);
-  }
-  return { coreDpsUids, totalLeaks, leakedByKey };
-}
-
-function minTileDist(r, c, tiles) {
-  let best = Infinity;
-  for (const [tr, tc] of tiles) {
-    const d = Math.abs(r - tr) + Math.abs(c - tc);
-    if (d < best) best = d;
-  }
-  return best;
-}
-
-/**
- * 基于本波真实地面怪流场路径与开局主力近战初始站位，判定当前按「单路」还是「双路」归因：
- * - 单路波次 → 单路；
- * - 单路图（共享近战格 ≥ 4）→ 默认单路（除非主力全分守独立两路且交汇口无人）；
- * - 双路图（共享近战格 ≤ 1）→ 默认双路（除非主力全压在唯一蓝门前交汇格）；
- * - 可选单双路图（共享近战格 2–3）→ 看主力近战初始摆位（分守独立两路 → 双路；缩交汇口 → 单路）。
- */
-function analyzeLaneLayout(grid, groundRoutes, initialOps, expendableIds) {
-  const routes = [...groundRoutes.values()];
-  if (routes.length < 2) {
-    return { isDualLane: false, laneOfTile: () => null, laneOfSpawn: () => null };
-  }
-  const spawnRows = routes.map((rt) => rt.sr);
-  const maxSr = Math.max(...spawnRows);
-  const minSr = Math.min(...spawnRows);
-  if (maxSr - minSr < 2) {
-    return { isDualLane: false, laneOfTile: () => null, laneOfSpawn: () => null };
-  }
-  const midSr = (maxSr + minSr) / 2;
-  const hiRoutes = routes.filter((rt) => rt.sr >= midSr);
-  const loRoutes = routes.filter((rt) => rt.sr < midSr);
-  const hiMap = new Map();
-  const loMap = new Map();
-  const goalKeys = new Set();
-  for (const rt of hiRoutes) {
-    goalKeys.add(`${rt.er},${rt.ec}`);
-    for (const [r, c] of rt.pts) hiMap.set(`${r},${c}`, [r, c]);
-  }
-  for (const rt of loRoutes) {
-    goalKeys.add(`${rt.er},${rt.ec}`);
-    for (const [r, c] of rt.pts) loMap.set(`${r},${c}`, [r, c]);
-  }
-
-  const sharedMelee = [];
-  const hiOnlyMelee = [];
-  const loOnlyMelee = [];
-  const sharedKeys = new Set();
-  const hiOnlyKeys = new Set();
-  const loOnlyKeys = new Set();
-  for (const [k, pt] of hiMap) {
-    if (goalKeys.has(k) || !grid.canStand(pt[0], pt[1], { ranged: false })) continue;
-    if (loMap.has(k)) { sharedMelee.push(pt); sharedKeys.add(k); }
-    else { hiOnlyMelee.push(pt); hiOnlyKeys.add(k); }
-  }
-  for (const [k, pt] of loMap) {
-    if (goalKeys.has(k) || sharedKeys.has(k) || !grid.canStand(pt[0], pt[1], { ranged: false })) continue;
-    loOnlyMelee.push(pt);
-    loOnlyKeys.add(k);
-  }
-
-  const allMeleeOps = [...initialOps.values()].filter((op) => op.blockCnt > 0 && !op.isRanged);
-  const nonExpMelee = allMeleeOps.filter((op) => !expendableIds.has(op.id));
-  const mainBlockers = nonExpMelee.length ? nonExpMelee : allMeleeOps;
-
-  let nShared = 0, nHi = 0, nLo = 0;
-  for (const op of mainBlockers) {
-    const k = `${op.homeR},${op.homeC}`;
-    if (sharedKeys.has(k)) { nShared++; continue; }
-    if (hiOnlyKeys.has(k)) { nHi++; continue; }
-    if (loOnlyKeys.has(k)) { nLo++; continue; }
-    const dS = minTileDist(op.homeR, op.homeC, sharedMelee);
-    const dH = minTileDist(op.homeR, op.homeC, hiOnlyMelee);
-    const dL = minTileDist(op.homeR, op.homeC, loOnlyMelee);
-    const best = Math.min(dS, dH, dL);
-    if (best > 1) continue;
-    if (dH < dL && dH <= dS) nHi++;
-    else if (dL < dH && dL <= dS) nLo++;
-    else if (dS === best) nShared++;
-  }
-
-  let isDualLane;
-  if (sharedMelee.length <= 1) {
-    isDualLane = !(nShared > 0 && nHi === 0 && nLo === 0);
-  } else if (sharedMelee.length >= 4) {
-    isDualLane = nHi > 0 && nLo > 0 && nShared === 0;
-  } else {
-    isDualLane = (nHi > 0 && nLo > 0) || (nShared === 0 && (nHi > 0 || nLo > 0));
-  }
-
-  const laneOfSpawn = (sr) => (!isDualLane ? null : sr >= midSr ? '上路' : '下路');
-  const laneOfTile = (r, c) => {
-    if (!isDualLane) return null;
-    const k = `${r},${c}`;
-    if (sharedKeys.has(k)) return null;
-    if (hiOnlyKeys.has(k)) return '上路';
-    if (loOnlyKeys.has(k)) return '下路';
-    const dS = minTileDist(r, c, sharedMelee);
-    const dH = minTileDist(r, c, hiOnlyMelee);
-    const dL = minTileDist(r, c, loOnlyMelee);
-    if (dS === 0 || (dH === dL && dH <= 2)) return null;
-    if (dH < dL) return '上路';
-    if (dL < dH) return '下路';
-    return r >= midSr ? '上路' : '下路';
-  };
-  return { isDualLane, laneOfTile, laneOfSpawn };
-}
-
-/**
- * 仅复跑一枚代表性失败种子（并跑 1 遍低伤基线定位核心输出）。
- * 终版 6+1 根因：超时 / 后排先倒 / 前排被秒杀 / 奶量不足 / 被控制 / 漏怪（合并输出与阻挡不足） + 飞行怪独立判定。
- */
 export function diagnose(seedSpec, ctx, playerId, missed = new Set()) {
-  activateVersion(ctx, mods);
-  const baseline = runLowDamageBaseline(seedSpec, ctx, playerId);
+  return runDiagnose(seedSpec, ctx, mods, playerId, missed);
+}
 
-  const battle = createBattleFromSpec(seedSpec, ctx.ds, { recordEvents: false, logger: QUIET_LOGGER });
-  const own = (u) => u?.kind === 'op' && u.ownerId === playerId;
-  const initialOps = new Map();
-  const stats = new Map();
-  const blocked = new Map(); // enemyId -> blocker info
-  const controls = new Map(); // unit -> { until, status }
-  const passedStunned = new Map(); // enemyId -> { time, name, status }
-  const squeezedPast = new Map(); // enemyId -> { time, name }
-  const groundRoutes = new Map(); // routeKey -> { sr, sc, er, ec, pts }
-  const enemySpawnInfo = new Map(); // enemyId -> { sr, sc, fly }
-  const raidedIds = new Set();
-  const raidEvents = [];
-  const deaths = [];
-  const leaks = [];
-
-  function snapshotInitialOps() {
-    if (initialOps.size) return;
-    for (const u of battle.allyUnits || []) {
-      if (!own(u) || u.deferDeploy) continue;
-      initialOps.set(u.id, {
-        id: u.id,
-        uid: u.uid,
-        name: u.name,
-        homeR: Number.isInteger(u.homeR) ? u.homeR : u.tileR,
-        homeC: Number.isInteger(u.homeC) ? u.homeC : u.tileC,
-        blockCnt: u.base?.blockCnt || 0,
-        respawnTime: u.base?.respawnTime || 0,
-        isRanged: u.def?.position === 'RANGED',
-        isHealerBase: u.def?.profession === 'MEDIC' || u.profile?.dmgType === 'heal',
-      });
-    }
+function evaluateRunFailure(index, run, playerId, bountySpecs, mode, spawns) {
+  const pp = run.result?.perPlayer?.[playerId];
+  const counted = (pp?.leaked || []).filter((l) => l && l.counted !== false);
+  const missed = new Set();
+  if (bountySpecs.length && pp) {
+    bountySpecs.forEach((b) => {
+      const lost = b.payout === 'perfect' ? counted.length > 0 : missedKill(b, pp, run.result.unspawned, spawns);
+      if (lost && (mode === 'duck' || b.kind !== 'duck')) missed.add(b.id);
+    });
   }
+  return { index, missed, leaks: counted.length, failed: Boolean(missed.size || counted.length) };
+}
 
-  function stat(u) {
-    let s = stats.get(u.id);
-    if (!s) {
-      s = {
-        firstHitAt: Infinity,
-        lastHealthyAt: battle.time,
-        taken: 0,
-        healed: 0,
-        maxHp: u.s?.maxHp || u.hp || 1,
-        hits: [],
-        heals: [],
-        skills: 0,
-        burstAt: -Infinity,
-        healer: u.def?.profession === 'MEDIC' || u.profile?.dmgType === 'heal',
-        healedTargets: new Set(),
-        healedBy: new Set(),
-        blockedCount: 0,
-        lastDamager: null,
-      };
-      stats.set(u.id, s);
-    }
-    if (u.s?.maxHp > s.maxHp) s.maxHp = u.s.maxHp;
-    return s;
+function sameMissedSet(a, b) {
+  if (a.size !== b.size) return false;
+  for (const id of a) {
+    if (!b.has(id)) return false;
   }
+  return true;
+}
 
-  battle.on('battleStart', snapshotInitialOps);
-  battle.on('enemySpawn', ({ enemy: e }) => {
-    snapshotInitialOps();
-    const sr = Math.round(e.spawnY);
-    const sc = Math.round(e.spawnX);
-    const fly = Boolean(e.motion === 'FLY' || e.isFlying);
-    enemySpawnInfo.set(e.id, { sr, sc, fly });
-    if (!fly) {
-      const goal = e.route?.legs?.at(-1);
-      const er = goal?.r ?? sr;
-      const ec = goal?.c ?? sc;
-      const rk = `${sr},${sc}->${er},${ec}`;
-      if (!groundRoutes.has(rk)) {
-        const pts = battle.grid.findPath(sr, sc, er, ec) || [[sr, sc], [er, ec]];
-        groundRoutes.set(rk, { sr, sc, er, ec, pts });
-      }
-    }
-  });
-  battle.on('skillStart', ({ unit: u }) => {
-    if (own(u)) stat(u).skills++;
-  });
-  battle.on('elementBurst', ({ target }) => {
-    if (own(target)) stat(target).burstAt = battle.time;
-  });
-  battle.on('heal', ({ source, target }) => {
-    if (own(source) && own(target) && source !== target) {
-      const s = stat(source);
-      s.healer = true;
-      s.healedTargets.add(target.id);
-    }
-  });
-  battle.on('hpChanged', ({ source, credit, target, delta }) => {
-    if (!own(target)) return;
-    const s = stat(target);
-    const maxHp = Math.max(1, target.s?.maxHp || s.maxHp);
-    if (delta < 0) {
-      const dmg = -delta;
-      const beforeHp = target.hp + dmg;
-      if (beforeHp >= maxHp * 0.85) s.lastHealthyAt = battle.time;
-      const src = source?.side === 'enemy' ? source : credit?.side === 'enemy' ? credit : null;
-      if (src) {
-        if (s.firstHitAt === Infinity) s.firstHitAt = battle.time;
-        s.lastDamager = {
-          name: src.name,
-          rangeRadius: src.base?.rangeRadius || src.def?.rangeRadius || 0,
-          x: src.x,
-          y: src.y,
-        };
-      } else if (s.firstHitAt === Infinity && source?.side !== 'ally') {
-        s.firstHitAt = battle.time;
-      }
-      s.taken += dmg;
-      s.hits.push({ t: battle.time, d: dmg });
-      return;
-    }
-    if (delta > 0) {
-      s.healed += delta;
-      s.heals.push({ t: battle.time, d: delta });
-      if (target.hp >= maxHp * 0.85) s.lastHealthyAt = battle.time;
-      if (own(source)) {
-        s.healedBy.add(source.id);
-        if (source !== target) {
-          const hs = stat(source);
-          hs.healer = true;
-          hs.healedTargets.add(target.id);
-        }
-      }
-    }
-  });
-  battle.on('blocked', ({ enemy, blocker }) => {
-    if (own(blocker)) stat(blocker).blockedCount++;
-    blocked.set(enemy.id, { id: blocker.id, name: blocker.name, isOp: own(blocker) });
-    passedStunned.delete(enemy.id);
-    squeezedPast.delete(enemy.id);
-  });
-  battle.on('statusApplied', ({ target, status, duration }) => {
-    if (own(target) && target.base?.blockCnt > 0 && ['stun', 'freeze', 'sleep'].includes(status)) {
-      const prev = controls.get(target);
-      const until = Math.max(prev?.until || 0, battle.time + (Number.isFinite(duration) ? duration : 30));
-      controls.set(target, { until, status });
-    }
-  });
-  let tickSeq = 0;
-  battle.on('tick', () => {
-    tickSeq++;
-    // 1) 被控失阻检测
-    if (controls.size) {
-      for (const [u, info] of controls) {
-        if (!u.alive || battle.time > info.until) { controls.delete(u); continue; }
-        if (!u.s.flags.stun) continue;
-        for (const e of battle.enemies) {
-          if (e.alive && !e.blockedBy && !e.isFlying && Math.hypot(e.x - u.x, e.y - u.y) <= 0.75) {
-            passedStunned.set(e.id, { time: battle.time, name: u.name, status: info.status });
-          }
-        }
-      }
-    }
-    // 2) 满阻挡挤过检测（每 3 tick 采样一次，约 0.1s 精度，显著降低开销）
-    if (tickSeq % 3 !== 0) return;
-    let hasUnblockedGround = false;
-    for (const e of battle.enemies) {
-      if (e.alive && !e.blockedBy && !e.isFlying && !squeezedPast.has(e.id)) { hasUnblockedGround = true; break; }
-    }
-    if (!hasUnblockedGround) return;
-    const fullBlockers = [];
-    for (const u of battle.allyUnits) {
-      if (!own(u) || !u.alive || !u.deployed || !u.ground || u.s.flags.stun || u.s.flags.noBlock || u.s.flags.liftoff) continue;
-      const cap = u.s.blockCnt || 0;
-      if (cap <= 0 || !u.blocking?.length) continue;
-      let used = 0;
-      for (let i = 0; i < u.blocking.length; i++) used += u.blocking[i].blockWeight ?? 1;
-      if (used >= cap) fullBlockers.push({ u, used, cap });
-    }
-    if (fullBlockers.length) {
-      for (const e of battle.enemies) {
-        if (!e.alive || e.blockedBy || e.isFlying || squeezedPast.has(e.id)) continue;
-        const w = e.blockWeight ?? 1;
-        for (const { u, used, cap } of fullBlockers) {
-          if (used + w > cap && Math.hypot(e.x - u.x, e.y - u.y) <= 0.75) {
-            squeezedPast.set(e.id, { time: battle.time, name: u.name });
-            break;
-          }
-        }
-      }
-    }
-  });
-  battle.on('death', ({ unit: u, killer, reason, dying }) => {
-    if (!own(u)) return;
-    if (reason === 'raid') {
-      raidedIds.add(u.id);
-      raidEvents.push({
-        time: battle.time,
-        id: u.id,
-        name: u.name,
-        homeR: Number.isInteger(u.homeR) ? u.homeR : u.tileR,
-        homeC: Number.isInteger(u.homeC) ? u.homeC : u.tileC,
-      });
-      stats.delete(u.id);
-      controls.delete(u);
-      return;
-    }
-    const s = stat(u);
-    const isRealDeath = (reason === 'killed' || dying)
-      && killer?.side !== 'ally'
-      && battle.time >= 0.2;
-    if (isRealDeath) {
-      const whileRaided = raidedIds.has(u.id) && (u.tileR !== u.homeR || u.tileC !== u.homeC);
-      const burst3s = s.hits.filter((h) => battle.time - h.t <= 3.0).reduce((a, h) => a + h.d, 0);
-      const heal3s = s.heals.filter((h) => battle.time - h.t <= 3.0).reduce((a, h) => a + h.d, 0);
-      const survSec = s.firstHitAt < Infinity ? Math.max(0, battle.time - s.firstHitAt) : 0;
-      const dropSec = Math.max(0, battle.time - Math.max(s.lastHealthyAt, s.firstHitAt < Infinity ? s.firstHitAt : battle.time));
-      const k = killer?.side === 'enemy' ? killer : s.lastDamager;
-      const killerRange = k ? (k.base?.rangeRadius || k.def?.rangeRadius || k.rangeRadius || 0) : 0;
-      const killerDist = k && k.x != null && k.y != null ? Math.hypot(k.x - u.x, k.y - u.y) : 0;
-      const rec = {
-        id: u.id,
-        uid: u.uid,
-        name: u.name,
-        time: battle.time,
-        homeR: Number.isInteger(u.homeR) ? u.homeR : u.tileR,
-        homeC: Number.isInteger(u.homeC) ? u.homeC : u.tileC,
-        row: u.tileR,
-        col: u.tileC,
-        blockCnt: u.base?.blockCnt || 0,
-        respawnTime: u.base?.respawnTime || 0,
-        isRanged: u.def?.position === 'RANGED',
-        healer: Boolean(s.healer || u.def?.profession === 'MEDIC' || u.profile?.dmgType === 'heal'),
-        healedTargets: new Set(s.healedTargets),
-        coreDps: baseline.coreDpsUids.has(u.uid),
-        blockedCount: s.blockedCount,
-        taken: s.taken,
-        healed: s.healed,
-        maxHp: Math.max(1, s.maxHp),
-        burst3s,
-        heal3s,
-        survSec,
-        dropSec,
-        skills: s.skills,
-        elemBurst: (battle.time - s.burstAt) <= 2.5,
-        killer: k?.name || '',
-        killerRanged: Boolean(k && (killerRange > 0 || killerDist > 1.3)),
-        whileRaided,
-        instantRevived: false,
-      };
-      deaths.push(rec);
-      battle.after(0, () => { if (u.alive) rec.instantRevived = true; });
-    }
-    raidedIds.delete(u.id);
-    stats.delete(u.id);
-    controls.delete(u);
-  });
-  battle.on('enemyLeak', ({ enemy: e }) => {
-    const sp = enemySpawnInfo.get(e.id);
-    const sr = sp ? sp.sr : Math.round(e.spawnY);
-    if (e.counted || missed.has(e.mods?.bountyId)) {
-      leaks.push({
-        time: battle.time,
-        id: e.id,
-        enemyKey: e.defId || e.name,
-        name: e.name,
-        sr,
-        bounty: e.mods?.bountyId,
-        fly: Boolean(e.motion === 'FLY' || e.isFlying),
-        stealth: Boolean(e.s.flags.stealth && !e.s.flags.stealthOff),
-      });
-    }
-  });
-  battle.runToEnd();
-  snapshotInitialOps();
-
-  // 判定快活炮灰集合（低再部署近战如砾 16s，非治疗，且队伍存在其他常规阻挡前排）
-  const fastRedeployOps = [...initialOps.values()].filter((op) =>
-    op.respawnTime > 0 && op.respawnTime <= 25 && !op.isRanged && !op.isHealerBase);
-  const hasOtherRegularBlocker = [...initialOps.values()].some((op) =>
-    op.blockCnt > 0 && !op.isRanged && !(op.respawnTime > 0 && op.respawnTime <= 25));
-  const expendableIds = new Set(hasOtherRegularBlocker ? fastRedeployOps.map((op) => op.id) : []);
-
-  const { isDualLane, laneOfTile, laneOfSpawn } = analyzeLaneLayout(battle.grid, groundRoutes, initialOps, expendableIds);
-  for (const d of deaths) d.lane = laneOfTile(d.homeR, d.homeC);
-  for (const ev of raidEvents) ev.lane = laneOfTile(ev.homeR, ev.homeC);
-
-  const seconds = (t) => `${Math.round(t)}s`;
-  const priority = leaks.filter((l) => missed.has(l.bounty));
-  const focus = priority.length ? priority : leaks;
-  const left = battle.enemies.filter((e) => e.alive && !e.isBoss && !e.mem?.noLeak);
-
-  // 1) 超时（不再单独区分「超时未刷新悬赏」）
-  if (!focus.length || (!priority.length && battle.reason === 'timeout' && left.length >= leaks.length)) {
-    const summary = left.length ? `超时（剩 ${left.length} 只）` : '超时';
-    const detail = left.length
-      ? `${seconds(battle.time)} 仍剩 ${left.length} 只敌人（如 ${left[0].name}）`
-      : `${seconds(battle.time)} 战斗超时结束`;
-    return { kind: 'timeout', lane: null, summary, details: [detail] };
-  }
-
-  // 按（路名 + 空/地 + 敌人名）分组，取漏怪数最多的组（平手取最早漏怪）
-  const groups = new Map();
-  for (const l of focus) {
-    l.lane = l.fly ? null : laneOfSpawn(l.sr);
-    const key = `${l.lane || ''}:${l.fly ? 'fly' : 'ground'}:${l.name}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(l);
-  }
-  const group = [...groups.values()].sort((a, b) => b.length - a.length || a[0].time - b[0].time)[0];
-  const l = group[0];
-  const lane = l.fly ? null : l.lane;
-  const lanePrefix = lane || '';
-  const leakTag = `漏${l.fly ? '飞行怪' : ''}${l.name}${group.length > 1 ? `×${group.length}` : ''}`;
-  const leakLine = `${seconds(l.time)} ${priority.length ? '悬赏目标' : ''}${l.fly ? '飞行怪' : ''}${lanePrefix}${l.name}漏过${group.length > 1 ? `（共 ${group.length} 只）` : ''}`;
-  const result = (kind, title, details = [], suffix = leakTag) => ({
-    kind,
-    lane,
-    summary: `${lanePrefix}${title}${suffix ? `（${suffix}）` : ''}`,
-    details: [...details, leakLine].slice(-3),
-  });
-
-  // 有效阵亡池：排除原地秒复活、突袭前飞在外阵亡、快活炮灰送死
-  const validDeaths = deaths.filter((d) =>
-    !d.instantRevived && !d.whileRaided && !expendableIds.has(d.id) && d.time <= l.time);
-
-  // 判断角色：关键前排（含奶盾如塞雷娅/黍/瑕光及正在挡怪的近战） vs 后排核心（高台治疗/高台或后置核心输出）
-  const blockerInfo = blocked.get(l.id);
-  const isFrontTankDeath = (d) =>
-    !d.isRanged && (d.blockCnt >= 2 || d.blockedCount > 0 || blockerInfo?.id === d.id);
-  const isBacklineCoreDeath = (d) =>
-    !isFrontTankDeath(d) && (d.healer || d.coreDps);
-  const inCausalWindow = (d) =>
-    l.time - d.time <= 35
-    || (d.respawnTime > 0 && d.time + d.respawnTime > l.time)
-    || d.id === blockerInfo?.id;
-  const laneMatchesFront = (d) =>
-    l.fly || !isDualLane || !lane || d.lane == null || d.lane === lane || d.id === blockerInfo?.id;
-  const laneMatchesBackline = (d) => {
-    if (l.fly || !isDualLane || !lane || d.lane == null || d.lane === lane) return true;
-    // 明确站在另一路的后排干员，仅在实际治疗过本路单位时才计入本路因果，避免将上路干员错标成下路
-    if (d.healer) {
-      for (const tid of d.healedTargets) {
-        const op = initialOps.get(tid);
-        if (op && (laneOfTile(op.homeR, op.homeC) === lane || laneOfTile(op.homeR, op.homeC) == null)) return true;
-      }
-    }
-    return false;
-  };
-
-  const causalFrontDeaths = validDeaths.filter((d) => isFrontTankDeath(d) && inCausalWindow(d) && laneMatchesFront(d));
-  const causalBackDeaths = validDeaths.filter((d) => isBacklineCoreDeath(d) && inCausalWindow(d) && laneMatchesBackline(d));
-
-  // 低伤不死基线若已经漏掉同等数量的同类目标，且漏怪未曾被倒地前排阻挡，说明阵亡非主因
-  const baseSameLeaked = baseline.leakedByKey.get(l.enemyKey) || 0;
-  const directBlockerDied = Boolean(blockerInfo && causalFrontDeaths.some((d) => d.id === blockerInfo.id));
-  const baselineAlreadyLeaked = !directBlockerDied && baseline.totalLeaks >= leaks.length && baseSameLeaked >= group.length;
-
-  // 2–4) 崩盘类（地面与飞行敌人共用，按因果先后判定）
-  if (!baselineAlreadyLeaked && (causalBackDeaths.length || causalFrontDeaths.length)) {
-    const firstFront = causalFrontDeaths[0] || null;
-    const firstBack = causalBackDeaths[0] || null;
-
-    // 2) 后排先倒（治疗或重要输出先于关键前排倒地）
-    if (firstBack && (!firstFront || firstBack.time < firstFront.time)) {
-      const role = firstBack.healer ? '治疗' : '核心输出';
-      const srcTag = firstBack.killer
-        ? `${firstBack.killerRanged ? '远程' : '近战'}「${firstBack.killer}」`
-        : (firstBack.killerRanged ? '远程伤害' : '敌方');
-      const d1 = `${seconds(firstBack.time)} ${firstBack.name}（${role}）被${srcTag}击倒`;
-      const details = [d1];
-      const followTank = causalFrontDeaths.find((d) => d.time >= firstBack.time);
-      if (followTank) details.push(`${seconds(followTank.time)} 前排 ${followTank.name} 随后倒地`);
-      const suffix = firstBack.killer
-        ? `${firstBack.name}被${firstBack.killer}击倒`
-        : `${firstBack.name} ${seconds(firstBack.time)} 倒`;
-      // 若倒地后排明确在另一路（例如跨路奶死导致本路崩盘），标题前缀按后排实际所在路标注，避免“下路（上路干员）”错位
-      const backLane = l.fly ? null : (firstBack.lane ?? lane);
-      const backPrefix = backLane || '';
-      return {
-        kind: 'backline',
-        lane: backLane,
-        summary: `${backPrefix}后排先倒（${l.fly ? `${suffix}·${leakTag}` : suffix}）`,
-        details: [...details, leakLine].slice(-3),
-      };
-    }
-
-    // 3–4) 关键前排倒地：前排被秒杀 vs 奶量不足
-    const tank = causalFrontDeaths.findLast((d) => d.id === blockerInfo?.id) || firstFront;
-    if (tank) {
-      const burstRatio = tank.burst3s / tank.maxHp;
-      const netBurstRatio = Math.max(0, tank.burst3s - tank.heal3s) / tank.maxHp;
-      const dpsRatio = tank.taken / Math.max(1, tank.survSec) / tank.maxHp;
-      const isQuickContactMelt = tank.survSec <= 5.0;
-      const isOpeningNoSkill = tank.survSec <= 8.5 && tank.skills === 0 && tank.dropSec <= 8.5 && dpsRatio >= 0.18;
-      const isMidSuddenSpike = tank.dropSec <= 3.0 && netBurstRatio >= 0.85 && burstRatio >= 1.15;
-      const isInstantBurst = isQuickContactMelt || isOpeningNoSkill || isMidSuddenSpike || tank.elemBurst;
-
-      const killerPart = tank.killer ? `（${tank.killer}）` : '';
-      const healStat = `承伤 ${Math.round(tank.taken)} / 有效治疗 ${Math.round(tank.healed)}`;
-      const suffix = `${tank.name} ${seconds(tank.time)} 倒`;
-      if (isInstantBurst) {
-        let d1;
-        if (tank.elemBurst) {
-          d1 = `${seconds(tank.time)} ${tank.name} 元素爆发后倒地${killerPart}`;
-        } else if (isQuickContactMelt || isOpeningNoSkill) {
-          const tag = tank.skills === 0 ? '·未开技能' : '';
-          d1 = `${seconds(tank.time)} ${tank.name} 接敌 ${tank.survSec.toFixed(1)}s 即被击倒${killerPart}${tag}`;
-        } else {
-          d1 = `${seconds(tank.time)} ${tank.name} ${Math.max(0.5, tank.dropSec).toFixed(1)}s 内被高爆发秒杀${killerPart}`;
-        }
-        return result('burst', '前排被秒杀', [d1, healStat], l.fly ? `${suffix}·${leakTag}` : suffix);
-      }
-      const noHealNote = tank.healed <= tank.taken * 0.03 ? '（几乎未吃到治疗）' : '';
-      const d1 = `${seconds(tank.time)} ${tank.name} 扛伤 ${Math.round(tank.survSec)}s 后倒地${killerPart}`;
-      return result('healing', '奶量不足', [d1, `${healStat}${noHealNote}`], l.fly ? `${suffix}·${leakTag}` : suffix);
-    }
-  }
-
-  // 飞行怪未崩盘 → 对空不足
-  if (l.fly) {
-    return {
-      kind: 'air',
-      lane: null,
-      summary: `对空不足（${leakTag}）`,
-      details: [leakLine],
-    };
-  }
-
-  // 5) 被控制（阵容完整、奶妈存活，但阻挡干员吃控失阻）
-  const cc = passedStunned.get(l.id);
-  if (cc) {
-    const stName = CONTROL_LABELS[cc.status] || '控制';
-    return result('control', '被控制', [`${seconds(cc.time)} ${cc.name} 被${stName}解除阻挡`], `${cc.name}被${stName}`);
-  }
-
-  // 6) 漏怪（合并输出/阻挡不足与缺阻挡为单一根因大类，明细写明具体过程）
-  const sq = squeezedPast.get(l.id);
-  if (sq) {
-    return result('leak', '漏怪', [`${seconds(sq.time)} ${sq.name} 满阻挡，${l.name} 被挤过（输出/阻挡不足）`]);
-  }
-  if (l.stealth && !blockerInfo) {
-    return result('leak', '漏怪', [`${l.name} 处于隐匿且未被阻挡显影（缺阻挡）`]);
-  }
-  const raidLeft = raidEvents.findLast((ev) => ev.time <= l.time && (!isDualLane || !lane || ev.lane === lane || ev.lane == null));
-  if (!blockerInfo && raidLeft) {
-    return result('leak', '漏怪', [`${seconds(raidLeft.time)} ${raidLeft.name} 突袭前飞离位，防线空出`]);
-  }
-  if (!blockerInfo) {
-    return result('leak', '漏怪', [`${lanePrefix || '该路'}无人阻挡 ${l.name}`]);
-  }
-  return result('leak', '漏怪', [`防线未崩，未能及时清理 ${l.name}（输出/阻挡不足）`]);
+function medianOf(nums) {
+  if (!nums.length) return 0;
+  const s = [...nums].sort((a, b) => a - b);
+  return s[Math.floor(s.length / 2)];
 }
 
 async function handleRun(msg) {
   const id = msg.id;
   const snapshot = msg.snapshot;
-  const seeds = Math.max(1, Math.min(30, Number(msg.seeds) || 10));
+  const seeds = Math.max(1, Math.min(200, Number(msg.seeds) || 200));
   const seedOffset = Math.max(0, Math.trunc(Number(msg.seedOffset) || 0));
+  const wantPartial = !msg.noPartial && seeds >= 40;
+  const partialTarget = wantPartial ? Math.min(20, Math.max(10, poolSize)) : 0;
   const t0 = performance.now();
 
   const spVersion = versionToSpId(snapshot.gameVersion);
@@ -1471,6 +964,61 @@ async function handleRun(msg) {
 
   try {
     if (snapshot.round === 14 || snapshot.round === 15) {
+      if (USE_FAST_WORKER) {
+        let partialSent = false;
+        const submitBossSeed = (seed, enableProbe) => {
+          const handle = ctx.pool.submit(
+            'bossSeed',
+            { snapshot, seed, spVersion, enableProbe },
+            {
+              priority: seed === 1 ? 2 : 1,
+              onProgress: seed === 1 ? (ev) => {
+                if (job.cancelled || !ev) return;
+                if (ev.kind === 'bossProgress' && ev.progress) {
+                  send({ type: 'bossProgress', id, progress: ev.progress });
+                } else if (ev.kind === 'limits' && Array.isArray(ev.limits)) {
+                  send({ type: 'limits', id, limits: ev.limits });
+                }
+              } : undefined,
+            },
+          );
+          job.handles.push(handle);
+          return handle.promise.then((val) => {
+            if (!partialSent && !job.cancelled) {
+              partialSent = true;
+              const partialOpts = enableProbe
+                ? {
+                    elapsedMs: performance.now() - t0,
+                    limits: val.probeRows,
+                    probeUnavailable: val.probeUnavailable,
+                    probeErrors: val.probeErrors,
+                  }
+                : {
+                    elapsedMs: performance.now() - t0,
+                  };
+              const partialBoss = mergeBossSeedResults([val.seedResult], partialOpts);
+              if (partialBoss) send({ type: 'boss', id, partial: true, boss: partialBoss });
+            }
+            return val;
+          });
+        };
+        const [r1, r2, r3, r4] = await Promise.all([
+          submitBossSeed(1, true),
+          submitBossSeed(2, true),
+          submitBossSeed(3, false),
+          submitBossSeed(4, false),
+        ]);
+        if (job.cancelled) return;
+        const mergedLimits = mergeBossProbeRows(r1.probeRows, r2.probeRows);
+        const finalBoss = mergeBossSeedResults([r1.seedResult, r2.seedResult, r3.seedResult, r4.seedResult], {
+          elapsedMs: performance.now() - t0,
+          limits: mergedLimits,
+          probeUnavailable: Boolean(r1.probeUnavailable || r2.probeUnavailable),
+          probeErrors: (r1.probeErrors || 0) + (r2.probeErrors || 0),
+        });
+        send({ type: 'boss', id, partial: false, boss: finalBoss });
+        return;
+      }
       const probe = mods.BOSS_PROBE_VERSION === 1
         ? createBossProbe(mods, ctx.raw, `seat-${snapshot.seat}`, limits => {
             if (!job.cancelled) send({ type: 'limits', id, limits });
@@ -1490,274 +1038,390 @@ async function handleRun(msg) {
     activateVersion(ctx, mods);
     const { spec, playerId, bountySpecs, spawns, scheduledCount, assumptions, unitMetaByUid } = buildSpecFromSnapshot(snapshot, ctx);
     const specFor = index => ({ ...spec, seed: (seedOffset + index + 1) * 1009 + snapshot.round * 37 + snapshot.seat });
+    const unstableCaps = computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid);
+    const mode = bountySpecs.some(b => b.kind !== 'duck') ? 'bounty' : 'duck';
+
+    const aggregateEntries = (entries, runDiagnosis, precomputedDiagnosis) => {
+      const nSeeds = entries.length;
+      const leaksList = [];
+      const lprList = [];
+      const killsList = [];
+      const timeList = [];
+      const enemyLeakTotal = new Map();
+      const enemyLeakSeeds = new Map();
+      const layerGainTotal = new Map();
+      const unitLayerTotal = new Map(); // uid -> Map<bondId, total>
+      const unitAgg = new Map();
+      let errors = 0;
+
+      const bountyCounts = bountySpecs.length ? {
+        mode, allCollected: 0, items: bountySpecs.map(({ payout, ...b }) => ({ ...b, collected: 0 })),
+      } : null;
+      const failures = [];
+      for (const [index, run] of entries) {
+        errors += Array.isArray(run.errors) ? run.errors.length : (Number(run.errors) || 0);
+        const pp = run.result?.perPlayer?.[playerId];
+        const counted = (pp?.leaked || []).filter((l) => l && l.counted !== false);
+        const missed = new Set();
+        if (!pp) throw new Error(`推演缺少 ${playerId} 的结算结果`);
+        if (bountyCounts) {
+          bountySpecs.forEach((b, i) => {
+            const lost = b.payout === 'perfect' ? counted.length > 0 : missedKill(b, pp, run.result.unspawned, spawns);
+            if (!lost) bountyCounts.items[i].collected++;
+            else if (mode === 'duck' || b.kind !== 'duck') missed.add(b.id);
+          });
+          if (!missed.size) bountyCounts.allCollected++;
+        }
+        if (missed.size || counted.length) failures.push({ index, missed, leaks: counted.length });
+        leaksList.push(counted.length);
+        lprList.push(Math.min(10, counted.reduce((s, l) => s + (l.lpr ?? 1), 0)));
+        killsList.push(pp?.killed ?? 0);
+        timeList.push(run.time ?? 0);
+
+        const seenInSeed = new Set();
+        for (const l of counted) {
+          enemyLeakTotal.set(l.enemyKey, (enemyLeakTotal.get(l.enemyKey) || 0) + 1);
+          seenInSeed.add(l.enemyKey);
+        }
+        for (const k of seenInSeed) enemyLeakSeeds.set(k, (enemyLeakSeeds.get(k) || 0) + 1);
+
+        for (const [bId, delta] of Object.entries(pp?.layerGains || {})) {
+          if (delta > 0) layerGainTotal.set(bId, (layerGainTotal.get(bId) || 0) + delta);
+        }
+
+        for (const [uidStr, byBond] of Object.entries(pp?.unitLayerGains || {})) {
+          const uid = Number(uidStr);
+          if (!Number.isFinite(uid) || !byBond || typeof byBond !== 'object') continue;
+          let m = unitLayerTotal.get(uid);
+          if (!m) { m = new Map(); unitLayerTotal.set(uid, m); }
+          for (const [bId, delta] of Object.entries(byBond)) {
+            if (delta > 0) m.set(bId, (m.get(bId) || 0) + delta);
+          }
+        }
+
+        const endAliveByUid = new Map((pp?.unitsEnd || []).map((u) => [u.uid, u.alive]));
+        for (const us of pp?.unitStats || []) {
+          if (us.kind !== 'op') continue;
+          const meta = unitMetaByUid.get(us.uid);
+          // 未登场的预绑定候补也出现在 unitsEnd，alive=false 不足以证明阵亡。
+          if (meta?.commandReserveFor != null && !endAliveByUid.get(us.uid) &&
+              !us.dmg && !us.kills && !us.heal && !us.taken && !us.attacks) continue;
+          const key = us.uid;
+          let agg = unitAgg.get(key);
+          if (!agg) {
+            agg = {
+              uid: us.uid,
+              chessId: meta?.chessId || us.defId || '',
+              charId: normalizeAvatarId(meta?.charId),
+              name: meta?.name || us.name || us.defId,
+              elite: meta?.elite ?? String(us.defId || '').endsWith('_b'),
+              dmg: 0,
+              kills: 0,
+              heal: 0,
+              taken: 0,
+              endDead: 0,
+            };
+            unitAgg.set(key, agg);
+          }
+          agg.dmg += us.dmg || 0;
+          agg.kills += us.kills || 0;
+          agg.heal += us.heal || 0;
+          agg.taken += us.taken || 0;
+          if (endAliveByUid.get(us.uid) === false) agg.endDead += 1;
+        }
+      }
+
+      const sorted = [...leaksList].sort((a, b) => a - b);
+      const meanLeaks = leaksList.reduce((a, b) => a + b, 0) / nSeeds;
+      const medianLeaks = sorted[Math.floor(sorted.length / 2)];
+      const bountySummary = bountyCounts && {
+        mode, allCollectProb: bountyCounts.allCollected / nSeeds,
+        items: bountyCounts.items.map(({ collected, ...b }) => ({ ...b, collectProb: collected / nSeeds })),
+      };
+      let diagnosis = null;
+      if (precomputedDiagnosis) {
+        diagnosis = precomputedDiagnosis.value;
+      } else if (runDiagnosis && failures.length) {
+        failures.sort((a, b) => Number(!!b.missed.size) - Number(!!a.missed.size)
+          || Math.abs(a.leaks - medianLeaks) - Math.abs(b.leaks - medianLeaks));
+        const { index, missed } = failures[0];
+        diagnosis = diagnose(specFor(index), ctx, playerId, missed);
+      }
+      const minLeaks = sorted[0];
+      const maxLeaks = sorted[sorted.length - 1];
+      const clearCount = leaksList.filter((x) => x === 0).length;
+      const clearProb = clearCount / nSeeds;
+      const leakProb = 1 - clearProb;
+      const meanLpr = lprList.reduce((a, b) => a + b, 0) / nSeeds;
+      const meanKills = killsList.reduce((a, b) => a + b, 0) / nSeeds;
+      const meanTime = timeList.reduce((a, b) => a + b, 0) / nSeeds;
+
+      const topLeaked = [...enemyLeakTotal.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 6)
+        .map(([enemyId, tot]) => ({
+          id: enemyId,
+          name: ctx.raw.enemies?.[enemyId]?.name || enemyId,
+          avgCount: Number((tot / nSeeds).toFixed(2)),
+          leakRate: Number(((enemyLeakSeeds.get(enemyId) || 0) / nSeeds).toFixed(2)),
+        }));
+
+      const layerGains = [...layerGainTotal.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([bId, tot]) => ({
+          id: bId,
+          name: ctx.raw.bonds?.[bId]?.name || bId,
+          avgLayers: Number((tot / nSeeds).toFixed(1)),
+        }))
+        .filter((x) => x.avgLayers >= 0.5);
+
+      const allUnitLayerUids = new Set([...unstableCaps.keys(), ...unitLayerTotal.keys()]);
+      const rawUnitLayers = [];
+      const unitLayerStats = [];
+      for (const uid of allUnitLayerUids) {
+        const capInfo = unstableCaps.get(uid);
+        const meta = unitMetaByUid.get(uid);
+        const bondMap = unitLayerTotal.get(uid) || new Map();
+        let total = 0;
+        const bondsRaw = [];
+        for (const [bId, val] of bondMap.entries()) {
+          if (val > 0) {
+            total += val;
+            bondsRaw.push({ id: bId, name: ctx.raw.bonds?.[bId]?.name || bId, total: val });
+          }
+        }
+        const cap = capInfo ? capInfo.cap : null;
+        const warnText = capInfo?.warnText || undefined;
+        const baseCap = capInfo?.baseCap;
+        const capBonds = capInfo?.capBonds;
+        const capBoosts = capInfo?.capBoosts;
+        const capDetail = capInfo?.capDetail;
+        if (!(cap > 0) && !(total > 0) && !warnText) continue;
+        const name = capInfo?.name || meta?.name || `#${uid}`;
+        const elite = capInfo?.elite ?? Boolean(meta?.elite);
+        const trigger = capInfo?.trigger || '战中';
+        const boostExtras = {
+          ...(baseCap != null ? { baseCap } : {}),
+          ...(capBonds?.length ? { capBonds } : {}),
+          ...(capBoosts?.length ? { capBoosts } : {}),
+          ...(capDetail ? { capDetail } : {}),
+        };
+        rawUnitLayers.push({ uid, name, elite, cap, trigger, ...(warnText ? { warnText } : {}), ...boostExtras, total, bonds: bondsRaw });
+        const avgLayers = Number((total / nSeeds).toFixed(1));
+        unitLayerStats.push({
+          uid,
+          name,
+          elite,
+          avgLayers,
+          cap,
+          trigger,
+          ...(warnText ? { warnText } : {}),
+          ...boostExtras,
+          bonds: bondsRaw
+            .sort((a, b) => b.total - a.total)
+            .map((b) => ({ id: b.id, name: b.name, avgLayers: Number((b.total / nSeeds).toFixed(1)) })),
+        });
+      }
+      unitLayerStats.sort((a, b) => {
+        const ra = a.warnText ? -1 : (a.cap ? a.avgLayers / a.cap : 2);
+        const rb = b.warnText ? -1 : (b.cap ? b.avgLayers / b.cap : 2);
+        if (ra !== rb) return ra - rb;
+        const da = (a.cap ?? 0) - a.avgLayers;
+        const db = (b.cap ?? 0) - b.avgLayers;
+        if (da !== db) return db - da;
+        return b.avgLayers - a.avgLayers;
+      });
+
+      const totalDmg = [...unitAgg.values()].reduce((s, u) => s + u.dmg, 0);
+      const unitStats = [...unitAgg.values()]
+        .map((u) => ({
+          uid: u.uid,
+          chessId: u.chessId,
+          charId: u.charId,
+          name: u.name,
+          elite: u.elite,
+          avgDmg: Math.round(u.dmg / nSeeds),
+          dmgShare: totalDmg > 0 ? Number((u.dmg / totalDmg).toFixed(3)) : 0,
+          avgKills: Number((u.kills / nSeeds).toFixed(1)),
+          avgHeal: Math.round(u.heal / nSeeds),
+          avgTaken: Math.round(u.taken / nSeeds),
+          endDeadRate: Number((u.endDead / nSeeds).toFixed(2)),
+        }))
+        .sort((a, b) => b.avgDmg - a.avgDmg || b.avgHeal - a.avgHeal);
+
+      return {
+        result: {
+          round: snapshot.round,
+          currentRound: snapshot.currentRound,
+          isFutureWave: snapshot.isFutureWave,
+          seat: snapshot.seat,
+          isSelf: snapshot.isSelf,
+          seeds: nSeeds,
+          scheduledCount,
+          bountySummary,
+          diagnosis,
+          meanLeaks: Number(meanLeaks.toFixed(2)),
+          medianLeaks,
+          minLeaks,
+          maxLeaks,
+          clearProb: Number(clearProb.toFixed(3)),
+          leakProb: Number(leakProb.toFixed(3)),
+          meanLpr: Number(meanLpr.toFixed(2)),
+          meanKills: Number(meanKills.toFixed(1)),
+          meanTime: Number(meanTime.toFixed(1)),
+          topLeaked,
+          layerGains,
+          unitLayerStats,
+          unitStats,
+          assumptions,
+          errors,
+          elapsedMs: Math.round(performance.now() - t0),
+          actualBattle: snapshot.actualBattle || null,
+        },
+        raw: {
+          seeds: nSeeds,
+          leaksList,
+          bountyCounts,
+          diagnosis,
+          lprSum: lprList.reduce((a, b) => a + b, 0),
+          killsSum: killsList.reduce((a, b) => a + b, 0),
+          timeSum: timeList.reduce((a, b) => a + b, 0),
+          errors,
+          enemyLeaks: [...enemyLeakTotal.entries()].map(([enemyId, total]) => ({
+            id: enemyId,
+            name: ctx.raw.enemies?.[enemyId]?.name || enemyId,
+            total,
+            seenSeeds: enemyLeakSeeds.get(enemyId) || 0,
+          })),
+          layerGains: [...layerGainTotal.entries()].map(([bId, total]) => ({
+            id: bId,
+            name: ctx.raw.bonds?.[bId]?.name || bId,
+            total,
+          })),
+          unitLayers: rawUnitLayers,
+          units: [...unitAgg.values()],
+        },
+      };
+    };
+
+    const runs = new Array(seeds);
+    const doneEntries = [];
+    const earlyLeaks = [];
+    const earlyFailures = [];
+    const preDiagThreshold = USE_FAST_WORKER && seeds >= 24 ? Math.max(20, seeds - poolSize) : 0;
+    let preDiag = null;
+    let doneCount = 0;
+    let partialSent = false;
+    const promises = [];
     for (let index = 0; index < seeds; index++) {
       const seedSpec = specFor(index);
-      job.handles.push(ctx.pool.submit('battle', { spec: seedSpec, players: [playerId] }));
+      const handle = ctx.pool.submit('battle', { spec: seedSpec, players: [playerId] });
+      job.handles.push(handle);
+      promises.push(handle.promise.then((run) => {
+        runs[index] = run;
+        doneCount++;
+        if (preDiagThreshold > 0 && !preDiag && !job.cancelled) {
+          const ev = evaluateRunFailure(index, run, playerId, bountySpecs, mode, spawns);
+          earlyLeaks.push(ev.leaks);
+          if (ev.failed) earlyFailures.push(ev);
+          if (doneCount >= preDiagThreshold && earlyFailures.length > 0) {
+            const earlyMedian = medianOf(earlyLeaks);
+            earlyFailures.sort((a, b) => Number(!!b.missed.size) - Number(!!a.missed.size)
+              || Math.abs(a.leaks - earlyMedian) - Math.abs(b.leaks - earlyMedian));
+            const cand = earlyFailures[0];
+            const dHandle = ctx.pool.submit(
+              'diagnose',
+              { spec: specFor(cand.index), playerId, spVersion, missed: [...cand.missed] },
+              { priority: 2 },
+            );
+            dHandle.promise.catch(() => {});
+            job.handles.push(dHandle);
+            preDiag = { cand, handle: dHandle };
+          }
+        }
+        if (partialTarget > 0 && !partialSent && !job.cancelled) {
+          doneEntries.push([index, run]);
+          if (doneEntries.length === partialTarget) {
+            partialSent = true;
+            try {
+              const snapPartial = aggregateEntries(doneEntries, false);
+              send({ type: 'partial', id, result: snapPartial.result });
+            } catch {
+              /* 首屏推送异常不影响完整结果 */
+            }
+          }
+        }
+        return run;
+      }));
     }
-    const runs = await Promise.all(job.handles.map((h) => h.promise));
+    await Promise.all(promises);
     if (job.cancelled) return;
 
-    const leaksList = [];
-    const lprList = [];
-    const killsList = [];
-    const timeList = [];
-    const enemyLeakTotal = new Map();
-    const enemyLeakSeeds = new Map();
-    const layerGainTotal = new Map();
-    const unitLayerTotal = new Map(); // uid -> Map<bondId, total>
-    const unitAgg = new Map();
-    let errors = 0;
-
-    const unstableCaps = computeUnstableOperatorCaps(spec, playerId, ctx, unitMetaByUid);
-
-    const mode = bountySpecs.some(b => b.kind !== 'duck') ? 'bounty' : 'duck';
-    const bountyCounts = bountySpecs.length ? {
-      mode, allCollected: 0, items: bountySpecs.map(({ payout, ...b }) => ({ ...b, collected: 0 })),
-    } : null;
-    const failures = [];
-    for (const [index, run] of runs.entries()) {
-      errors += Array.isArray(run.errors) ? run.errors.length : (Number(run.errors) || 0);
-      const pp = run.result?.perPlayer?.[playerId];
-      const counted = (pp?.leaked || []).filter((l) => l && l.counted !== false);
-      const missed = new Set();
-      if (!pp) throw new Error(`推演缺少 ${playerId} 的结算结果`);
-      if (bountyCounts) {
-        bountySpecs.forEach((b, i) => {
-          const lost = b.payout === 'perfect' ? counted.length > 0 : missedKill(b, pp, run.result.unspawned, spawns);
-          if (!lost) bountyCounts.items[i].collected++;
-          else if (mode === 'duck' || b.kind !== 'duck') missed.add(b.id);
-        });
-        if (!missed.size) bountyCounts.allCollected++;
+    let precomputedDiagnosis = null;
+    if (USE_FAST_WORKER) {
+      const finalLeaks = [];
+      const finalFailures = [];
+      for (let index = 0; index < seeds; index++) {
+        const ev = evaluateRunFailure(index, runs[index], playerId, bountySpecs, mode, spawns);
+        finalLeaks.push(ev.leaks);
+        if (ev.failed) finalFailures.push(ev);
       }
-      if (missed.size || counted.length) failures.push({ index, missed, leaks: counted.length });
-      leaksList.push(counted.length);
-      lprList.push(Math.min(10, counted.reduce((s, l) => s + (l.lpr ?? 1), 0)));
-      killsList.push(pp?.killed ?? 0);
-      timeList.push(run.time ?? 0);
-
-      const seenInSeed = new Set();
-      for (const l of counted) {
-        enemyLeakTotal.set(l.enemyKey, (enemyLeakTotal.get(l.enemyKey) || 0) + 1);
-        seenInSeed.add(l.enemyKey);
-      }
-      for (const k of seenInSeed) enemyLeakSeeds.set(k, (enemyLeakSeeds.get(k) || 0) + 1);
-
-      for (const [bId, delta] of Object.entries(pp?.layerGains || {})) {
-        if (delta > 0) layerGainTotal.set(bId, (layerGainTotal.get(bId) || 0) + delta);
-      }
-
-      for (const [uidStr, byBond] of Object.entries(pp?.unitLayerGains || {})) {
-        const uid = Number(uidStr);
-        if (!Number.isFinite(uid) || !byBond || typeof byBond !== 'object') continue;
-        let m = unitLayerTotal.get(uid);
-        if (!m) { m = new Map(); unitLayerTotal.set(uid, m); }
-        for (const [bId, delta] of Object.entries(byBond)) {
-          if (delta > 0) m.set(bId, (m.get(bId) || 0) + delta);
+      if (!finalFailures.length) {
+        if (preDiag) {
+          try { preDiag.handle.cancel(); } catch { /* ignore */ }
         }
-      }
-
-      const endAliveByUid = new Map((pp?.unitsEnd || []).map((u) => [u.uid, u.alive]));
-      for (const us of pp?.unitStats || []) {
-        if (us.kind !== 'op') continue;
-        const meta = unitMetaByUid.get(us.uid);
-        // 未登场的预绑定候补也出现在 unitsEnd，alive=false 不足以证明阵亡。
-        if (meta?.commandReserveFor != null && !endAliveByUid.get(us.uid) &&
-            !us.dmg && !us.kills && !us.heal && !us.taken && !us.attacks) continue;
-        const key = us.uid;
-        let agg = unitAgg.get(key);
-        if (!agg) {
-          agg = {
-            uid: us.uid,
-            chessId: meta?.chessId || us.defId || '',
-            charId: normalizeAvatarId(meta?.charId),
-            name: meta?.name || us.name || us.defId,
-            elite: meta?.elite ?? String(us.defId || '').endsWith('_b'),
-            dmg: 0,
-            kills: 0,
-            heal: 0,
-            taken: 0,
-            endDead: 0,
-          };
-          unitAgg.set(key, agg);
+        precomputedDiagnosis = { value: null };
+      } else {
+        const finalMedian = medianOf(finalLeaks);
+        finalFailures.sort((a, b) => Number(!!b.missed.size) - Number(!!a.missed.size)
+          || Math.abs(a.leaks - finalMedian) - Math.abs(b.leaks - finalMedian));
+        const best = finalFailures[0];
+        const preMatch = preDiag && finalFailures.find((f) => f.index === preDiag.cand.index);
+        const canReuse = Boolean(
+          preDiag
+          && preMatch
+          && Boolean(preDiag.cand.missed.size) === Boolean(best.missed.size)
+          && sameMissedSet(preDiag.cand.missed, preMatch.missed)
+          && Math.abs(preDiag.cand.leaks - finalMedian) === Math.abs(best.leaks - finalMedian),
+        );
+        if (canReuse) {
+          try {
+            const val = await preDiag.handle.promise;
+            if (job.cancelled) return;
+            precomputedDiagnosis = { value: val };
+          } catch {
+            if (job.cancelled) return;
+            precomputedDiagnosis = { value: null };
+          }
+        } else {
+          if (preDiag) {
+            try { preDiag.handle.cancel(); } catch { /* ignore */ }
+          }
+          const dHandle = ctx.pool.submit(
+            'diagnose',
+            { spec: specFor(best.index), playerId, spVersion, missed: [...best.missed] },
+            { priority: 2 },
+          );
+          dHandle.promise.catch(() => {});
+          job.handles.push(dHandle);
+          try {
+            const val = await dHandle.promise;
+            if (job.cancelled) return;
+            precomputedDiagnosis = { value: val };
+          } catch {
+            if (job.cancelled) return;
+            precomputedDiagnosis = { value: null };
+          }
         }
-        agg.dmg += us.dmg || 0;
-        agg.kills += us.kills || 0;
-        agg.heal += us.heal || 0;
-        agg.taken += us.taken || 0;
-        if (endAliveByUid.get(us.uid) === false) agg.endDead += 1;
       }
     }
 
-    const sorted = [...leaksList].sort((a, b) => a - b);
-    const meanLeaks = leaksList.reduce((a, b) => a + b, 0) / seeds;
-    const medianLeaks = sorted[Math.floor(sorted.length / 2)];
-    const bountySummary = bountyCounts && {
-      mode, allCollectProb: bountyCounts.allCollected / seeds,
-      items: bountyCounts.items.map(({ collected, ...b }) => ({ ...b, collectProb: collected / seeds })),
-    };
-    let diagnosis = null;
-    if (failures.length) {
-      failures.sort((a, b) => Number(!!b.missed.size) - Number(!!a.missed.size)
-        || Math.abs(a.leaks - medianLeaks) - Math.abs(b.leaks - medianLeaks));
-      const { index, missed } = failures[0];
-      diagnosis = diagnose(specFor(index), ctx, playerId, missed);
-    }
-    const minLeaks = sorted[0];
-    const maxLeaks = sorted[sorted.length - 1];
-    const clearCount = leaksList.filter((x) => x === 0).length;
-    const clearProb = clearCount / seeds;
-    const leakProb = 1 - clearProb;
-    const meanLpr = lprList.reduce((a, b) => a + b, 0) / seeds;
-    const meanKills = killsList.reduce((a, b) => a + b, 0) / seeds;
-    const meanTime = timeList.reduce((a, b) => a + b, 0) / seeds;
-
-    const topLeaked = [...enemyLeakTotal.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 6)
-      .map(([enemyId, tot]) => ({
-        id: enemyId,
-        name: ctx.raw.enemies?.[enemyId]?.name || enemyId,
-        avgCount: Number((tot / seeds).toFixed(2)),
-        leakRate: Number(((enemyLeakSeeds.get(enemyId) || 0) / seeds).toFixed(2)),
-      }));
-
-    const layerGains = [...layerGainTotal.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([bId, tot]) => ({
-        id: bId,
-        name: ctx.raw.bonds?.[bId]?.name || bId,
-        avgLayers: Number((tot / seeds).toFixed(1)),
-      }))
-      .filter((x) => x.avgLayers >= 0.5);
-
-    const allUnitLayerUids = new Set([...unstableCaps.keys(), ...unitLayerTotal.keys()]);
-    const rawUnitLayers = [];
-    const unitLayerStats = [];
-    for (const uid of allUnitLayerUids) {
-      const capInfo = unstableCaps.get(uid);
-      const meta = unitMetaByUid.get(uid);
-      const bondMap = unitLayerTotal.get(uid) || new Map();
-      let total = 0;
-      const bondsRaw = [];
-      for (const [bId, val] of bondMap.entries()) {
-        if (val > 0) {
-          total += val;
-          bondsRaw.push({ id: bId, name: ctx.raw.bonds?.[bId]?.name || bId, total: val });
-        }
-      }
-      const cap = capInfo ? capInfo.cap : null;
-      const warnText = capInfo?.warnText || undefined;
-      const baseCap = capInfo?.baseCap;
-      const capBonds = capInfo?.capBonds;
-      const capBoosts = capInfo?.capBoosts;
-      const capDetail = capInfo?.capDetail;
-      if (!(cap > 0) && !(total > 0) && !warnText) continue;
-      const name = capInfo?.name || meta?.name || `#${uid}`;
-      const elite = capInfo?.elite ?? Boolean(meta?.elite);
-      const trigger = capInfo?.trigger || '战中';
-      const boostExtras = {
-        ...(baseCap != null ? { baseCap } : {}),
-        ...(capBonds?.length ? { capBonds } : {}),
-        ...(capBoosts?.length ? { capBoosts } : {}),
-        ...(capDetail ? { capDetail } : {}),
-      };
-      rawUnitLayers.push({ uid, name, elite, cap, trigger, ...(warnText ? { warnText } : {}), ...boostExtras, total, bonds: bondsRaw });
-      const avgLayers = Number((total / seeds).toFixed(1));
-      unitLayerStats.push({
-        uid,
-        name,
-        elite,
-        avgLayers,
-        cap,
-        trigger,
-        ...(warnText ? { warnText } : {}),
-        ...boostExtras,
-        bonds: bondsRaw
-          .sort((a, b) => b.total - a.total)
-          .map((b) => ({ id: b.id, name: b.name, avgLayers: Number((b.total / seeds).toFixed(1)) })),
-      });
-    }
-    unitLayerStats.sort((a, b) => {
-      const ra = a.warnText ? -1 : (a.cap ? a.avgLayers / a.cap : 2);
-      const rb = b.warnText ? -1 : (b.cap ? b.avgLayers / b.cap : 2);
-      if (ra !== rb) return ra - rb;
-      const da = (a.cap ?? 0) - a.avgLayers;
-      const db = (b.cap ?? 0) - b.avgLayers;
-      if (da !== db) return db - da;
-      return b.avgLayers - a.avgLayers;
-    });
-
-    const totalDmg = [...unitAgg.values()].reduce((s, u) => s + u.dmg, 0);
-    const unitStats = [...unitAgg.values()]
-      .map((u) => ({
-        uid: u.uid,
-        chessId: u.chessId,
-        charId: u.charId,
-        name: u.name,
-        elite: u.elite,
-        avgDmg: Math.round(u.dmg / seeds),
-        dmgShare: totalDmg > 0 ? Number((u.dmg / totalDmg).toFixed(3)) : 0,
-        avgKills: Number((u.kills / seeds).toFixed(1)),
-        avgHeal: Math.round(u.heal / seeds),
-        avgTaken: Math.round(u.taken / seeds),
-        endDeadRate: Number((u.endDead / seeds).toFixed(2)),
-      }))
-      .sort((a, b) => b.avgDmg - a.avgDmg || b.avgHeal - a.avgHeal);
-
+    const finalPayload = aggregateEntries(runs.map((run, index) => [index, run]), true, precomputedDiagnosis);
     send({
       type: 'result',
       id,
-      result: {
-        round: snapshot.round,
-        currentRound: snapshot.currentRound,
-        isFutureWave: snapshot.isFutureWave,
-        seat: snapshot.seat,
-        isSelf: snapshot.isSelf,
-        seeds,
-        scheduledCount,
-        bountySummary,
-        diagnosis,
-        meanLeaks: Number(meanLeaks.toFixed(2)),
-        medianLeaks,
-        minLeaks,
-        maxLeaks,
-        clearProb: Number(clearProb.toFixed(3)),
-        leakProb: Number(leakProb.toFixed(3)),
-        meanLpr: Number(meanLpr.toFixed(2)),
-        meanKills: Number(meanKills.toFixed(1)),
-        meanTime: Number(meanTime.toFixed(1)),
-        topLeaked,
-        layerGains,
-        unitLayerStats,
-        unitStats,
-        assumptions,
-        errors,
-        elapsedMs: Math.round(performance.now() - t0),
-        actualBattle: snapshot.actualBattle || null,
-      },
-      raw: {
-        seeds,
-        leaksList,
-        bountyCounts,
-        diagnosis,
-        lprSum: lprList.reduce((a, b) => a + b, 0),
-        killsSum: killsList.reduce((a, b) => a + b, 0),
-        timeSum: timeList.reduce((a, b) => a + b, 0),
-        errors,
-        enemyLeaks: [...enemyLeakTotal.entries()].map(([enemyId, total]) => ({
-          id: enemyId,
-          name: ctx.raw.enemies?.[enemyId]?.name || enemyId,
-          total,
-          seenSeeds: enemyLeakSeeds.get(enemyId) || 0,
-        })),
-        layerGains: [...layerGainTotal.entries()].map(([bId, total]) => ({
-          id: bId,
-          name: ctx.raw.bonds?.[bId]?.name || bId,
-          total,
-        })),
-        unitLayers: rawUnitLayers,
-        units: [...unitAgg.values()],
-      },
+      result: finalPayload.result,
+      raw: finalPayload.raw,
     });
   } catch (err) {
     if (!job.cancelled) {
@@ -1801,6 +1465,8 @@ if (isMain) {
     }
     if (msg.cmd === 'run') {
       handleRun(msg).catch((err) => send({ type: 'error', id: msg.id, error: err?.message || String(err) }));
+    } else if (msg.cmd === 'warmup') {
+      handleWarmup(msg);
     } else if (msg.cmd === 'cancel') {
       handleCancel(msg.id);
     } else if (msg.cmd === 'shutdown') {

@@ -203,10 +203,10 @@ export interface SimViewState {
 
 export const DEFAULT_SIM_PREFERENCES: SimPreferences = {
   enabled: true,
-  seeds: 10,
+  seeds: 200,
 };
 
-const MAX_ACC_SEEDS = 200;
+const MAX_ACC_SEEDS = 400;
 const MAX_CACHE_ENTRIES = 32;
 
 interface CachedSimulation {
@@ -505,7 +505,7 @@ export function normalizeSimPreferences(raw: unknown, base: SimPreferences = DEF
   const obj = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : base.enabled;
   const rawSeeds = Number(obj.seeds);
-  const seeds = Number.isFinite(rawSeeds) ? Math.max(4, Math.min(30, Math.round(rawSeeds))) : base.seeds;
+  const seeds = Number.isFinite(rawSeeds) ? Math.max(4, Math.min(200, Math.round(rawSeeds))) : base.seeds;
   return { enabled, seeds };
 }
 
@@ -566,6 +566,55 @@ export function snapshotSig(s: SimSnapshot, seeds: number): string {
   });
 }
 
+function seatSigPart(s: SimSnapshot) {
+  return [
+    s.seat,
+    s.hp ?? null,
+    s.shopLevel ?? null,
+    s.bandId ?? null,
+    s.commandEffectId ?? null,
+    s.pickedBuffChoices ?? null,
+    s.cmdUses ?? null,
+    (s.board ?? []).map((u) => [
+      u.uid, u.chessId, u.x, u.y, u.dir, u.items,
+      u.loadout?.skillIndex, u.loadout?.currentEquip, u.loadout?.potentialRank,
+      u.loadout?.cultivateEffectId, u.loadout?.charId, u.loadout?.charType,
+    ]),
+    (s.bench ?? []).map((u) => [
+      u.uid, u.chessId, u.slot, u.handSlot, u.items, u.charId,
+      u.loadout?.skillIndex, u.loadout?.currentEquip, u.loadout?.potentialRank,
+      u.loadout?.cultivateEffectId, u.loadout?.charId, u.loadout?.charType,
+    ]),
+    s.summons ?? null,
+    s.bonds ?? null,
+  ];
+}
+
+/** 仅纳入影响 Boss 战结果的确定性字段，剔除金币/散装/战后统计等易波动字段避免误击穿缓存。 */
+export function bossSnapshotSig(s: SimSnapshot): string {
+  const mates = (s.teammates ?? [])
+    .slice()
+    .sort((a, b) => a.seat - b.seat)
+    .map(seatSigPart);
+  return JSON.stringify([
+    s.gameVersion,
+    s.modeId,
+    s.mapId,
+    s.round,
+    s.seat,
+    s.isSelf,
+    s.hasLoadouts,
+    s.boss ? [s.boss.id, s.boss.round, s.boss.hidden, s.boss.maxHp, s.boss.teamHp, s.boss.groups, s.boss.enemies] : null,
+    s.matchBands ?? null,
+    s.teammateBands ?? null,
+    s.teammateDeckCarriers?.map((c) => [c.seat, c.chessId, c.charId]) ?? null,
+    s.enemyEffects ?? null,
+    s.currentEnemyEffects ?? null,
+    seatSigPart(s),
+    mates,
+  ]);
+}
+
 function snapshotDigest(s: SimSnapshot): string {
   return crypto.createHash('sha256').update(snapshotSig(s, 0)).digest('hex');
 }
@@ -615,9 +664,11 @@ export interface SimJob {
   snapshot: SimSnapshot;
   seeds: number;
   seedOffset: number;
+  noPartial?: boolean;
   progress?: (progress: SimViewState['bossProgress']) => void;
   limits?: (rows: BossLimitRow[]) => void;
   boss?: (prediction: BossPrediction, partial: boolean) => void;
+  partial?: (result: SimResult) => void;
   result: (result: SimResult, raw?: SimBatchRaw) => void;
   error: (error: string) => void;
 }
@@ -637,6 +688,14 @@ export class SimWorkerHostClient {
   constructor(private readonly opts: HostOptions) { this.root = opts.spRoot; }
 
   get ready(): boolean { return this.childReady; }
+
+  /** 启动后静默预热默认最新赛季 Worker 池，消除首局推演冷启动等待。 */
+  prewarm(gameVersion = 'V3_1_1'): void {
+    if (this.disposed || !this.root || this.childCrashCount >= 3) return;
+    if (!fs.existsSync(path.join(this.root, 'server', 'data.js'))) return;
+    if (!this.child) this.startChild();
+    this.sendToChild({ cmd: 'warmup', gameVersion });
+  }
 
   nextId(): number { return ++this.reqSeq; }
 
@@ -677,7 +736,14 @@ export class SimWorkerHostClient {
     const wireId = this.nextId();
     this.active = { job, wireId };
     if (!this.child) this.startChild();
-    this.sendToChild({ cmd: 'run', id: wireId, snapshot: job.snapshot, seeds: job.seeds, seedOffset: job.seedOffset });
+    this.sendToChild({
+      cmd: 'run',
+      id: wireId,
+      snapshot: job.snapshot,
+      seeds: job.seeds,
+      seedOffset: job.seedOffset,
+      ...(job.noPartial ? { noPartial: true } : {}),
+    });
   }
 
   private startChild(): void {
@@ -721,6 +787,10 @@ export class SimWorkerHostClient {
       }
       if (msg?.type === 'error' && msg.id == null) return fail(String(msg.error || '推演引擎加载失败'));
       if (!this.active || msg?.id !== this.active.wireId) return;
+      if (msg.type === 'partial' && msg.result) {
+        this.active.job.partial?.(msg.result);
+        return;
+      }
       if (msg.type === 'bossProgress') {
         this.active.job.progress?.(msg.progress);
         return;
@@ -1174,8 +1244,8 @@ export class SimService {
     const snap = engine.buildSimSnapshot({ seat, targetRound: round });
     if (!snap?.boss) return this.showMissing(view, seat, round, seat === engine.seatUsed);
 
-    // 含队友装备、指令、阵位和 Boss 分组，避免换阵后误用同席位旧结果。
-    const sig = JSON.stringify(snap);
+    // 仅纳入影响 Boss 战结果的阵容、朝向、装备、盟约、指令与 Boss 分组，避免无关金币波动击穿缓存。
+    const sig = bossSnapshotSig(snap);
     if (!options.force) {
       if (sig === this.inflightSig && (!options.defer || this.inflightManual)) return;
       if (sig === this.pendingSig && !options.immediate && !options.defer) return;
@@ -1201,7 +1271,7 @@ export class SimService {
     }
     if (options.manual) this.clearFailureState();
     else if (this.shouldThrottleAutoRun(sig)) return;
-    this.scheduleRun(snap, sig, 2, options.immediate ? 0 : 75, { manual: options.manual });
+    this.scheduleRun(snap, sig, 4, options.immediate ? 0 : 75, { manual: options.manual });
   }
 
   private onBossResult(id: number, boss: BossPrediction, partial: boolean): void {
@@ -1218,7 +1288,9 @@ export class SimService {
         if (!first.done) this.bossCache.delete(first.value);
       }
     }
-    this.emitState({ ...this.state, status: partial ? 'running' : 'ready', reason: '', seeds: boss.seeds, bossProgress: undefined, limits: boss.limits, boss });
+    const nextLimits = boss.limits ?? (partial ? this.state.limits : undefined);
+    const nextBoss = nextLimits !== undefined && boss.limits === undefined ? { ...boss, limits: nextLimits } : boss;
+    this.emitState({ ...this.state, status: partial ? 'running' : 'ready', reason: '', seeds: nextBoss.seeds, bossProgress: undefined, limits: nextLimits, boss: nextBoss });
   }
 
   /**
@@ -1384,7 +1456,7 @@ export class SimService {
       return;
     }
 
-    const delayMs = ctx.listening ? 420 : 180;
+    const delayMs = ctx.listening ? 180 : 140;
     this.scheduleRun(snap, sig, this.prefs.seeds, delayMs);
   }
 
@@ -1433,7 +1505,7 @@ export class SimService {
       return this.current;
     }
 
-    const seeds = req.seeds ? Math.max(4, Math.min(30, Math.round(req.seeds))) : this.prefs.seeds;
+    const seeds = req.seeds ? Math.max(4, Math.min(200, Math.round(req.seeds))) : this.prefs.seeds;
     const sig = snapshotSig(snap, seeds);
     this.clearFailureState();
     if (!req.force && this.emitCached(sig, view, true)) return this.current;
@@ -1546,6 +1618,7 @@ export class SimService {
     if (this.inflightId !== id) return;
     this.host.run({
       id, priority: this.opts.priority ?? 'high', snapshot: snap, seeds, seedOffset: this.inflightSeedOffset,
+      ...(this.inflightAppend ? { noPartial: true } : {}),
       resetProgress: () => {
         if (id === this.inflightId) this.emitState({ ...this.state, boss: undefined, limits: undefined, bossProgress: undefined, seeds });
       },
@@ -1556,8 +1629,29 @@ export class SimService {
         if (id === this.inflightId) this.emitState({ ...this.state, limits });
       },
       boss: (boss, partial) => this.onBossResult(id, boss, partial),
+      partial: result => this.onChildPartial(id, result),
       result: (result, raw) => this.onChildResult(id, result, raw),
       error: error => this.onChildError(id, error),
+    });
+  }
+
+  private onChildPartial(id: number, result: SimResult): void {
+    if (id !== this.inflightId || this.inflightAppend) return;
+    const enriched = this.enrich(result, this.lastEngine?.current);
+    this.emitState({
+      available: this.available,
+      enabled: this.prefs.enabled,
+      seeds: this.state.seeds,
+      status: 'running',
+      reason: '',
+      round: enriched.round,
+      currentRound: enriched.currentRound,
+      isFutureWave: enriched.isFutureWave,
+      seat: enriched.seat,
+      isSelf: enriched.isSelf,
+      result: enriched,
+      stale: false,
+      error: '',
     });
   }
 

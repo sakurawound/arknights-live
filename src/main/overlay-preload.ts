@@ -33,6 +33,7 @@ contextBridge.exposeInMainWorld('overlayApi', {
   openStudio: () => ipcRenderer.invoke('overlay:open-studio'),
   addMark: (note?: string) => ipcRenderer.invoke('mark:add', note),
   routeData: () => ipcRenderer.invoke('maps:routes'),
+  operatorRanges: () => ipcRenderer.invoke('maps:operator-ranges'),
   terrainMap: (levelId: string, stage: string) => ipcRenderer.invoke('maps:get', levelId, stage),
   simRun: (req?: unknown) => ipcRenderer.invoke('sim:run', req),
   onFrame: (cb: (payload: unknown) => void) => sub('overlay:frame', cb),

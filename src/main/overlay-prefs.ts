@@ -27,6 +27,8 @@ export interface OverlayPreferences {
   themeOverride: OverlayThemeOverride;
   /** 面板底色的不透明度：0 只剩文字与图标，1 完全不透明；null 用各面板的原始设计值。 */
   panelOpacity: number | null;
+  /** 关闭悬浮窗背景毛玻璃（backdrop-filter），降低全屏透明窗口 GPU 合成占用。 */
+  disableBackdropBlur: boolean;
   disabledWidgets: Partial<Record<OverlayWidgetId, boolean>>;
   positionOverrides: Partial<Record<OverlayPhaseKey, Partial<Record<OverlayWidgetId, { x: number; y: number }>>>>;
   scaleOverrides: Partial<Record<OverlayPhaseKey, Partial<Record<OverlayWidgetId, number>>>>;
@@ -71,6 +73,7 @@ export const DEFAULT_OVERLAY_PREFERENCES: OverlayPreferences = {
   expandShortcut: '`',
   themeOverride: 'hybrid',
   panelOpacity: null,
+  disableBackdropBlur: false,
   disabledWidgets: {},
   positionOverrides: {},
   scaleOverrides: {},
@@ -181,6 +184,7 @@ export function normalizeOverlayPreferences(
     railEnabled: typeof obj.railEnabled === 'boolean' ? obj.railEnabled : base.railEnabled,
     themeOverride,
     panelOpacity,
+    disableBackdropBlur: typeof obj.disableBackdropBlur === 'boolean' ? obj.disableBackdropBlur : base.disableBackdropBlur,
     disabledWidgets,
     positionOverrides,
     scaleOverrides,

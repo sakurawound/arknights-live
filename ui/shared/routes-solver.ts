@@ -8,10 +8,51 @@ export interface RoutePoint {
 export interface SolvedEnemyRoute {
   motion: 'walk' | 'fly';
   isBounty: boolean;
+  isBoss?: boolean;
+  isPatrol?: boolean;
   label: string;
   segments: RoutePoint[][];
   spot: RoutePoint | null;
+  teleports?: Array<{ from: RoutePoint; to: RoutePoint }>;
 }
+
+export interface BossCatalogEntry {
+  id: string;
+  round: 14 | 15;
+  name: string;
+  enemyId: string;
+}
+
+export interface SolvedBossOverview {
+  bossId: string;
+  round: 14 | 15;
+  bossName: string;
+  bossEnemyId: string;
+  levelId: string;
+  isSolo: boolean;
+  bossRoutes: SolvedEnemyRoute[];
+  walkRoutes: SolvedEnemyRoute[];
+  flyRoutes: SolvedEnemyRoute[];
+}
+
+export const BOSS_META_BY_ID: Record<string, BossCatalogEntry> = {
+  boss_1: { id: 'boss_1', round: 14, name: '假想敌：胄', enemyId: 'enemy_9013_acstmk' },
+  boss_2: { id: 'boss_2', round: 14, name: '假想敌：铳', enemyId: 'enemy_9017_achunt' },
+  boss_3: { id: 'boss_3', round: 14, name: '假想敌：管', enemyId: 'enemy_9021_acduml' },
+  boss_4: { id: 'boss_4', round: 14, name: '盐风主教昆图斯', enemyId: 'enemy_1521_dslily' },
+  boss_6: { id: 'boss_6', round: 14, name: '阿利斯泰尔，帝国余晖', enemyId: 'enemy_9032_aclionk' },
+  boss_7: { id: 'boss_7', round: 14, name: '“萨米的意志”', enemyId: 'enemy_9033_acdeer' },
+  boss_11: { id: 'boss_11', round: 14, name: '假想敌：械', enemyId: 'enemy_9029_acfnc' },
+  boss_12: { id: 'boss_12', round: 14, name: '假想敌：茧', enemyId: 'enemy_9035_acspider' },
+  boss_13: { id: 'boss_13', round: 14, name: '假想敌：鳍', enemyId: 'enemy_9037_aceel' },
+  boss_17: { id: 'boss_17', round: 14, name: '矩兽', enemyId: 'enemy_2124_dyjsfg' },
+  boss_8: { id: 'boss_8', round: 15, name: '假想敌：胄', enemyId: 'enemy_9013_acstmk_2' },
+  boss_9: { id: 'boss_9', round: 15, name: '假想敌：铳', enemyId: 'enemy_9017_achunt_2' },
+  boss_10: { id: 'boss_10', round: 15, name: '假想敌：管', enemyId: 'enemy_9021_acduml_2' },
+  boss_14: { id: 'boss_14', round: 15, name: '假想敌：械', enemyId: 'enemy_9029_acfnc_2' },
+  boss_15: { id: 'boss_15', round: 15, name: '假想敌：茧', enemyId: 'enemy_9035_acspider_2' },
+  boss_16: { id: 'boss_16', round: 15, name: '假想敌：鳍', enemyId: 'enemy_9037_aceel_2' },
+};
 
 interface RawRoute {
   m?: 'W' | 'F';
@@ -64,7 +105,14 @@ function resolveLevel(active: RouteDataset, state: ViewState): RawLevel | null {
   const entries = mode?.[String(state.round)];
   if (!Array.isArray(entries) || !entries.length) return null;
   if (entries.length === 1) return active.levels?.[entries[0].l] || null;
-  const bossId = state.boss?.round === state.round ? state.boss.id : null;
+  const bossId =
+    state.boss?.round === state.round
+      ? state.boss.id
+      : state.round === 14
+        ? state.plannedBosses?.normal?.id ?? null
+        : state.round === 15
+          ? state.plannedBosses?.hidden?.id ?? null
+          : null;
   const matched = bossId ? entries.find((e) => e.b === bossId) : null;
   return matched ? active.levels?.[matched.l] || null : null;
 }
@@ -403,7 +451,13 @@ function expandRoute(
   walkable: Set<string>,
   unblockable?: Set<string> | null,
   deepWater?: Set<string> | null,
-): { motion: 'walk' | 'fly'; segments: RoutePoint[][]; spot: RoutePoint | null } {
+): {
+  motion: 'walk' | 'fly';
+  isPatrol: boolean;
+  segments: RoutePoint[][];
+  spot: RoutePoint | null;
+  teleports: Array<{ from: RoutePoint; to: RoutePoint }>;
+} {
   const toCell = (r: number, c: number): RoutePoint => ({ row: r + (isBoss ? 1 : 2), col: c + 2 });
   const start = toCell(raw.s[0], raw.s[1]);
   const end = toCell(raw.e[0], raw.e[1]);
@@ -413,7 +467,7 @@ function expandRoute(
   const motion: 'walk' | 'fly' = raw.m === 'F' ? 'fly' : 'walk';
 
   if (!patrols.length && !moves.length && ((start.row === end.row && start.col === end.col) || (raw.w || 0) >= 50)) {
-    return { motion, segments: [], spot: start };
+    return { motion, isPatrol: false, segments: [], spot: start, teleports: [] };
   }
   if (patrols.length) {
     const seg: RoutePoint[] = [];
@@ -427,13 +481,15 @@ function expandRoute(
       const leg = motion === 'fly' ? [cur, patrols[0]] : solveSmoothedWalk(walkable, cur, patrols[0], unblockable, deepWater);
       appendSegment(seg, leg);
     }
-    return { motion, segments: [simplify(seg)], spot: null };
+    return { motion, isPatrol: true, segments: [simplify(seg)], spot: null, teleports: [] };
   }
 
   const segments: RoutePoint[][] = [];
+  const teleports: Array<{ from: RoutePoint; to: RoutePoint }> = [];
   let cur = start;
   let curSeg: RoutePoint[] = [];
   let hidden = false;
+  let vanishAt: RoutePoint | null = null;
   for (const cp of cps) {
     if (cp[0] === 'M') {
       const dst = toCell(cp[1], cp[2]);
@@ -444,10 +500,16 @@ function expandRoute(
       cur = dst;
     } else if (cp[0] === 'D') {
       if (curSeg.length >= 2) segments.push(simplify(curSeg));
+      vanishAt = cur;
       curSeg = [];
       hidden = true;
     } else if (cp[0] === 'A') {
-      cur = toCell(cp[1], cp[2]);
+      const appearAt = toCell(cp[1], cp[2]);
+      if (vanishAt) {
+        teleports.push({ from: vanishAt, to: appearAt });
+        vanishAt = null;
+      }
+      cur = appearAt;
       curSeg = [];
       hidden = false;
     }
@@ -457,7 +519,7 @@ function expandRoute(
     appendSegment(curSeg, leg);
     if (curSeg.length >= 2) segments.push(simplify(curSeg));
   }
-  return { motion, segments, spot: null };
+  return { motion, isPatrol: false, segments, spot: null, teleports };
 }
 
 export interface TerrainCellLike {
@@ -477,7 +539,7 @@ export interface TerrainCellLike {
 export function solveRoutesForEnemy(
   routeData: unknown,
   state: ViewState | null,
-  target: { enemyId: string; name: string; isBounty?: boolean; round?: number },
+  target: { enemyId: string; name: string; isBounty?: boolean; isBoss?: boolean; round?: number },
   terrainCells?: TerrainCellLike[] | null,
 ): SolvedEnemyRoute[] {
   if (!state || !target.enemyId) return [];
@@ -488,32 +550,21 @@ export function solveRoutesForEnemy(
   if (!level) return [];
 
   const isBoss = Boolean(level.boss);
-  const walkable =
-    terrainCells && terrainCells.length
-      ? new Set(terrainCells.filter((c) => c.passable === 'ALL').map((c) => `${c.row},${c.col}`))
-      : defaultWalkable(isBoss);
-  const deepWater =
-    terrainCells && terrainCells.length
-      ? new Set(
-          terrainCells
-            .filter((c) => c.passable === 'ALL' && (c.key === 'tile_deepsea' || c.key === 'tile_deepwater'))
-            .map((c) => `${c.row},${c.col}`),
-        )
-      : null;
-  const unblockable =
-    terrainCells && terrainCells.length
-      ? new Set(
-          terrainCells
-            .filter(
-              (c) =>
-                c.passable === 'ALL' &&
-                (c.key === 'tile_deepsea' ||
-                  c.key === 'tile_deepwater' ||
-                  (c.buildable && c.buildable !== 'ALL' && c.buildable !== 'MELEE')),
-            )
-            .map((c) => `${c.row},${c.col}`),
-        )
-      : null;
+  const { walkable, deepWater, unblockable } = buildWalkabilitySets(isBoss, terrainCells);
+
+  const bossEnemyId =
+    state.boss?.round === effRound
+      ? state.boss.enemyId
+      : effRound === 14
+        ? state.plannedBosses?.normal?.enemyId
+        : effRound === 15
+          ? state.plannedBosses?.hidden?.enemyId
+          : null;
+  const wantBossRoutes = Boolean(
+    isBoss &&
+      level.bossRoutes?.length &&
+      (target.isBoss || (bossEnemyId && target.enemyId === bossEnemyId)),
+  );
 
   const routeIndices = new Set<number>();
   const wave =
@@ -522,7 +573,11 @@ export function solveRoutesForEnemy(
       : (state.wavePlan?.find((w) => w.round === effRound) ?? null);
   const actions = Array.isArray(wave?.actions) ? wave.actions : [];
 
-  if (target.isBounty) {
+  if (wantBossRoutes) {
+    for (const ri of level.bossRoutes!) {
+      if (ri >= 0 && level.routes[ri]) routeIndices.add(ri);
+    }
+  } else if (target.isBounty) {
     // 客户端 `_InsertSpActionToNormal`：悬赏怪只插入首个对应地面/飞行刷怪动作，固定单条路线
     const isFly = Array.isArray(active.flyEnemies) && active.flyEnemies.includes(target.enemyId);
     const wantCode = isFly ? 'F' : 'W';
@@ -561,14 +616,273 @@ export function solveRoutesForEnemy(
     const sig = JSON.stringify([expanded.motion, expanded.spot, expanded.segments]);
     if (seenSig.has(sig)) continue;
     seenSig.add(sig);
-    const gate = !isBoss ? (raw.s[0] >= 2 ? '上红门' : '下红门') : raw.s[0] >= 3 ? '上路' : '下路';
+    const gate = !isBoss
+      ? raw.s[0] >= 2
+        ? '上红门'
+        : '下红门'
+      : wantBossRoutes
+        ? expanded.spot
+          ? '中路驻守'
+          : raw.e[1] <= 8
+            ? '左半场巡逻'
+            : '右半场巡逻'
+        : raw.s[0] >= 3
+          ? '上路'
+          : '下路';
     out.push({
       motion: expanded.motion,
       isBounty: Boolean(target.isBounty),
-      label: `${target.isBounty ? '悬赏 · ' : ''}${target.name}（${gate} · ${expanded.motion === 'fly' ? '飞行' : '地面'}）`,
+      isBoss: wantBossRoutes,
+      isPatrol: expanded.isPatrol,
+      label: `${wantBossRoutes ? '首领 · ' : target.isBounty ? '悬赏 · ' : ''}${target.name}（${gate}${wantBossRoutes ? '' : ` · ${expanded.motion === 'fly' ? '飞行' : '地面'}`}）`,
       segments: expanded.segments,
       spot: expanded.spot,
+      teleports: expanded.teleports.length ? expanded.teleports : undefined,
     });
   }
   return out;
+}
+
+function buildWalkabilitySets(isBoss: boolean, terrainCells?: TerrainCellLike[] | null) {
+  const walkable =
+    terrainCells && terrainCells.length
+      ? new Set(terrainCells.filter((c) => c.passable === 'ALL').map((c) => `${c.row},${c.col}`))
+      : defaultWalkable(isBoss);
+  const deepWater =
+    terrainCells && terrainCells.length
+      ? new Set(
+          terrainCells
+            .filter((c) => c.passable === 'ALL' && (c.key === 'tile_deepsea' || c.key === 'tile_deepwater'))
+            .map((c) => `${c.row},${c.col}`),
+        )
+      : null;
+  const unblockable =
+    terrainCells && terrainCells.length
+      ? new Set(
+          terrainCells
+            .filter(
+              (c) =>
+                c.passable === 'ALL' &&
+                (c.key === 'tile_deepsea' ||
+                  c.key === 'tile_deepwater' ||
+                  (c.buildable && c.buildable !== 'ALL' && c.buildable !== 'MELEE')),
+            )
+            .map((c) => `${c.row},${c.col}`),
+        )
+      : null;
+  return { walkable, deepWater, unblockable };
+}
+
+type ModeRoundEntries = Record<string, Array<{ l: string; b?: string }>>;
+
+/** 列出当前游戏版本可用的全部 R14 / R15 Boss 图鉴目录（按 R14 常规首领 → R15 隐秘首领排序）。 */
+export function listBossCatalog(
+  routeData: unknown,
+  gameVersion?: string | null,
+  modeId?: string | null,
+): BossCatalogEntry[] {
+  const active = activeDataset(
+    routeData as RouteDataset,
+    gameVersion ? ({ gameVersion } as ViewState) : null,
+  );
+  const modes = active?.modes;
+  if (!modes) return [];
+  const hasFullBossPool = (m?: ModeRoundEntries) =>
+    Boolean(m && Array.isArray(m['14']) && m['14'].length > 0 && Array.isArray(m['15']) && m['15'].length > 0);
+  const candidates: Array<ModeRoundEntries | undefined> = [
+    modeId ? modes[modeId] : undefined,
+    active.defaultMode ? modes[active.defaultMode] : undefined,
+    ...Object.values(modes),
+  ];
+  const mode =
+    candidates.find((m) => hasFullBossPool(m)) ||
+    candidates.find((m) => Boolean(m && (m['14']?.length || m['15']?.length)));
+  if (!mode) return [];
+  const out: BossCatalogEntry[] = [];
+  const seen = new Set<string>();
+  for (const round of [14, 15] as const) {
+    const entries = mode[String(round)];
+    if (!Array.isArray(entries)) continue;
+    for (const e of entries) {
+      if (!e?.b || seen.has(e.b)) continue;
+      seen.add(e.b);
+      const meta = BOSS_META_BY_ID[e.b];
+      out.push(meta || { id: e.b, round, name: e.b, enemyId: '' });
+    }
+  }
+  return out;
+}
+
+const BOSS_OVERVIEW_CACHE_LIMIT = 64;
+const bossOverviewCache = new Map<string, SolvedBossOverview>();
+
+/**
+ * 解析指定 R14/R15 Boss 关卡的全景路线图数据（拆分为 Boss 本体 + 地面伴随 + 飞行伴随，均做几何去重）。
+ * 支持自动识别单人模式 (`_s`) 与联机双半场，也允许在图鉴/弹窗中手动切换单人或联机视图。
+ */
+export function solveBossOverviewRoutes(
+  routeData: unknown,
+  opts: {
+    round: 14 | 15;
+    bossId?: string | null;
+    bossName?: string | null;
+    bossEnemyId?: string | null;
+    modeId?: string | null;
+    gameVersion?: string | null;
+    solo?: boolean;
+  },
+  terrainCells?: TerrainCellLike[] | null,
+): SolvedBossOverview | null {
+  const terrainSig =
+    terrainCells && terrainCells.length
+      ? `${terrainCells.length}:${terrainCells[0].row},${terrainCells[0].col},${terrainCells[0].key ?? ''}:${terrainCells[terrainCells.length - 1].row},${terrainCells[terrainCells.length - 1].col},${terrainCells[terrainCells.length - 1].key ?? ''}`
+      : 'default';
+  const cacheKey = [
+    opts.gameVersion ?? '',
+    opts.modeId ?? '',
+    opts.solo == null ? 'auto' : opts.solo ? '1' : '0',
+    opts.round,
+    opts.bossId ?? '',
+    opts.bossName ?? '',
+    opts.bossEnemyId ?? '',
+    terrainSig,
+  ].join('|');
+  const cached = bossOverviewCache.get(cacheKey);
+  if (cached) {
+    bossOverviewCache.delete(cacheKey);
+    bossOverviewCache.set(cacheKey, cached);
+    return cached;
+  }
+  const active = activeDataset(
+    routeData as RouteDataset,
+    opts.gameVersion ? ({ gameVersion: opts.gameVersion } as ViewState) : null,
+  );
+  const modes = active?.modes;
+  if (!modes || !active?.levels) return null;
+
+  const isSolo =
+    opts.solo != null
+      ? opts.solo
+      : Boolean(opts.modeId && /^mode_(?:single|training)/i.test(opts.modeId));
+  const rKey = String(opts.round);
+  const hasEntry = (m?: ModeRoundEntries, strictBoss = true): boolean => {
+    const list = m?.[rKey];
+    if (!Array.isArray(list) || !list.length) return false;
+    return !strictBoss || !opts.bossId || list.some((e) => e.b === opts.bossId);
+  };
+  const sameSideRe = isSolo ? /^mode_single_/i : /^mode_multi_/i;
+  const pickSameSide = (strictBoss: boolean): ModeRoundEntries | undefined => {
+    const keys = Object.keys(modes).filter((k) => sameSideRe.test(k));
+    const preferred = keys.find(
+      (k) => hasEntry(modes[k], strictBoss) && modes[k]['14']?.length && modes[k]['15']?.length,
+    );
+    if (preferred) return modes[preferred];
+    const fallback = keys.find((k) => hasEntry(modes[k], strictBoss));
+    return fallback ? modes[fallback] : undefined;
+  };
+
+  let mode: ModeRoundEntries | undefined;
+  if (opts.modeId && sameSideRe.test(opts.modeId) && hasEntry(modes[opts.modeId], true)) {
+    mode = modes[opts.modeId];
+  } else if (opts.solo != null) {
+    mode = pickSameSide(true) || pickSameSide(false);
+  } else {
+    mode =
+      (opts.modeId && hasEntry(modes[opts.modeId], true) ? modes[opts.modeId] : undefined) ||
+      pickSameSide(true) ||
+      (active.defaultMode && hasEntry(modes[active.defaultMode], true)
+        ? modes[active.defaultMode]
+        : undefined) ||
+      pickSameSide(false) ||
+      Object.values(modes).find((m) => hasEntry(m, true)) ||
+      Object.values(modes).find((m) => hasEntry(m, false));
+  }
+  const entries = mode?.[rKey];
+  if (!Array.isArray(entries) || !entries.length) return null;
+
+  const matched = (opts.bossId ? entries.find((e) => e.b === opts.bossId) : null) ?? entries[0];
+  if (!matched) return null;
+  const levelId = matched.l;
+  const level = active.levels[levelId];
+  if (!level) return null;
+
+  const meta = matched.b ? BOSS_META_BY_ID[matched.b] : undefined;
+  const bossId = matched.b || opts.bossId || '';
+  const bossName = opts.bossName || meta?.name || bossId || `R${opts.round} 首领`;
+  const bossEnemyId = opts.bossEnemyId || meta?.enemyId || '';
+
+  const { walkable, deepWater, unblockable } = buildWalkabilitySets(true, terrainCells);
+  const bossIdxSet = new Set<number>(level.bossRoutes || []);
+
+  const bossRoutes: SolvedEnemyRoute[] = [];
+  const walkRoutes: SolvedEnemyRoute[] = [];
+  const flyRoutes: SolvedEnemyRoute[] = [];
+  const seenBoss = new Set<string>();
+  const seenWalk = new Set<string>();
+  const seenFly = new Set<string>();
+
+  for (let ri = 0; ri < level.routes.length; ri++) {
+    const raw = level.routes[ri];
+    if (!raw) continue;
+    const expanded = expandRoute(raw, true, walkable, unblockable, deepWater);
+    const sig = JSON.stringify([expanded.motion, expanded.spot, expanded.segments, expanded.teleports]);
+
+    if (bossIdxSet.has(ri)) {
+      if (seenBoss.has(sig)) continue;
+      seenBoss.add(sig);
+      const label = expanded.spot
+        ? `${bossName}（中路驻守）`
+        : `${bossName}（${raw.e[1] <= 8 ? '左半场巡逻' : '右半场巡逻'}）`;
+      bossRoutes.push({
+        motion: expanded.motion,
+        isBounty: false,
+        isBoss: true,
+        isPatrol: expanded.isPatrol,
+        label,
+        segments: expanded.segments,
+        spot: expanded.spot,
+        teleports: expanded.teleports.length ? expanded.teleports : undefined,
+      });
+    } else if (expanded.motion === 'fly') {
+      if (seenFly.has(sig)) continue;
+      seenFly.add(sig);
+      flyRoutes.push({
+        motion: 'fly',
+        isBounty: false,
+        label: `飞行伴随（${raw.e[1] <= 8 ? '攻左蓝门' : '攻右蓝门'}）`,
+        segments: expanded.segments,
+        spot: expanded.spot,
+        teleports: expanded.teleports.length ? expanded.teleports : undefined,
+      });
+    } else {
+      if (seenWalk.has(sig)) continue;
+      seenWalk.add(sig);
+      walkRoutes.push({
+        motion: 'walk',
+        isBounty: false,
+        label: `地面伴随（${raw.e[1] <= 8 ? '攻左蓝门' : '攻右蓝门'}）`,
+        segments: expanded.segments,
+        spot: expanded.spot,
+        teleports: expanded.teleports.length ? expanded.teleports : undefined,
+      });
+    }
+  }
+
+  const solved: SolvedBossOverview = {
+    bossId,
+    round: opts.round,
+    bossName,
+    bossEnemyId,
+    levelId,
+    isSolo: levelId.endsWith('_s') || isSolo,
+    bossRoutes,
+    walkRoutes,
+    flyRoutes,
+  };
+  bossOverviewCache.set(cacheKey, solved);
+  if (bossOverviewCache.size > BOSS_OVERVIEW_CACHE_LIMIT) {
+    const oldest = bossOverviewCache.keys().next();
+    if (!oldest.done) bossOverviewCache.delete(oldest.value);
+  }
+  return solved;
 }

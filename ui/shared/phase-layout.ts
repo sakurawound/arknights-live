@@ -28,6 +28,7 @@ export const DEFAULT_OVERLAY_PREFERENCES: OverlayPreferences = {
   expandShortcut: '`',
   themeOverride: 'hybrid',
   panelOpacity: null,
+  disableBackdropBlur: false,
   disabledWidgets: {},
   positionOverrides: {},
   scaleOverrides: {},

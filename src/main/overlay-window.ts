@@ -64,6 +64,35 @@ function nativeHandleString(win: BrowserWindow | null): string | null {
   }
 }
 
+function slimAssistRound(a: any): any {
+  if (!a || typeof a !== 'object') return a;
+  return {
+    ...a,
+    enemies: [],
+    enemiesByType: [],
+    players: Array.isArray(a.players) ? a.players.map((p: any) => (p && typeof p === 'object' ? { ...p, enemies: [] } : p)) : a.players,
+  };
+}
+
+function slimOverlayFramePayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object') return payload;
+  const obj = payload as Record<string, unknown>;
+  const st = obj.state;
+  if (!st || typeof st !== 'object') return payload;
+  const sv = st as Record<string, unknown>;
+  const hasAssistances = Array.isArray(sv.assistances) && sv.assistances.length > 0;
+  const hasAssistance = Boolean(sv.assistance);
+  if (!hasAssistances && !hasAssistance) return payload;
+  return {
+    ...obj,
+    state: {
+      ...sv,
+      assistances: hasAssistances ? (sv.assistances as any[]).map(slimAssistRound) : sv.assistances,
+      assistance: hasAssistance ? slimAssistRound(sv.assistance) : sv.assistance,
+    },
+  };
+}
+
 function sameRect(a: Rect | null, b: Rect | null): boolean {
   return Boolean(a && b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
 }
@@ -108,7 +137,7 @@ export class OverlayController {
   private lastWaveToggleAt = 0;
   private lastEscAt = 0;
   private calibrating = false;
-  private modalTab: 'sim' | 'team' | 'attr' | null = null;
+  private modalTab: 'sim' | 'team' | 'attr' | 'boss' | null = null;
   private lastAppliedInteractive: boolean | null = null;
   private lastEscCaptureActive = false;
 
@@ -540,8 +569,8 @@ export class OverlayController {
   }
 
   openModal(tab: unknown): void {
-    const clean: 'sim' | 'team' | 'attr' | null =
-      tab === 'sim' || tab === 'team' || tab === 'attr' ? tab : null;
+    const clean: 'sim' | 'team' | 'attr' | 'boss' | null =
+      tab === 'sim' || tab === 'team' || tab === 'attr' || tab === 'boss' ? tab : null;
     if (clean && this.prefs.collapsed) this.setPreferences({ collapsed: false });
     this.modalTab = clean;
     this.syncClickThrough();
@@ -594,12 +623,13 @@ export class OverlayController {
   }
 
   updateFrame(payload: unknown): void {
-    this.lastFramePayload = payload;
+    const slim = slimOverlayFramePayload(payload);
+    this.lastFramePayload = slim;
     if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed()) {
-      this.overlayWin.webContents.send('overlay:frame', payload);
+      this.overlayWin.webContents.send('overlay:frame', slim);
     }
     if (this.railReady && this.railWin && !this.railWin.isDestroyed()) {
-      this.railWin.webContents.send('rail:frame', payload);
+      this.railWin.webContents.send('rail:frame', slim);
     }
   }
 

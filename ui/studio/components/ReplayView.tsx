@@ -31,6 +31,7 @@ interface Props {
   onSwitchLive: () => void;
   sim: SimViewState | null;
   terrainBundle: TerrainBundle | null;
+  bossTerrainBundle?: TerrainBundle | null;
   routeData: unknown;
   devMode: boolean;
   onOpenReview: () => void;
@@ -144,6 +145,7 @@ export function ReplayView(props: Props) {
     onSwitchLive,
     sim,
     terrainBundle,
+    bossTerrainBundle,
     routeData,
     devMode,
     onOpenReview,
@@ -660,6 +662,7 @@ export function ReplayView(props: Props) {
               assetsBase={assetsBase}
               state={state}
               terrainBundle={terrainBundle}
+              bossTerrainBundle={bossTerrainBundle}
               routeData={routeData}
               hoveredEnemy={hoveredEnemy}
               selectedSeat={selectedSeat}
@@ -1149,6 +1152,45 @@ export function ReplayView(props: Props) {
                   </span>
                   <span style={{ fontSize: '11px', color: 'var(--text-2)' }}>悬停看棋盘路线</span>
                 </div>
+
+                {/* R14/R15 首领本体行（悬停在棋盘与 Boss 路线图上高亮首领巡逻/驻守路径） */}
+                {(() => {
+                  const wr = activeWave?.round ?? state?.round ?? 0;
+                  if (wr !== 14 && wr !== 15) return null;
+                  const bInfo =
+                    state?.boss?.round === wr
+                      ? { name: state.boss.name, enemyId: state.boss.enemyId }
+                      : wr === 15
+                        ? state?.plannedBosses?.hidden ?? null
+                        : state?.plannedBosses?.normal ?? null;
+                  if (!bInfo?.enemyId) return null;
+                  return (
+                    <div
+                      class={`st-enemy-row is-bounty ${hoveredEnemy?.enemyId === bInfo.enemyId && hoveredEnemy?.isBoss ? 'is-hover' : ''}`}
+                      onMouseEnter={() =>
+                        setHoveredEnemy({
+                          enemyId: bInfo.enemyId,
+                          name: bInfo.name,
+                          isBoss: true,
+                          round: wr,
+                        })
+                      }
+                      onMouseLeave={() => setHoveredEnemy(null)}
+                    >
+                      <div class="st-row" style={{ gap: '7px' }}>
+                        <img
+                          src={enemyIconUrl(assetsBase, bInfo.enemyId)}
+                          alt={bInfo.name}
+                          onError={(ev) =>
+                            handleEnemyIconError(ev.currentTarget as HTMLImageElement, assetsBase, bInfo.enemyId)
+                          }
+                        />
+                        <span>首领 · {bInfo.name}</span>
+                      </div>
+                      <strong style={{ color: '#fbbf24' }}>BOSS</strong>
+                    </div>
+                  );
+                })()}
 
                 {activeBounty && (
                   <div

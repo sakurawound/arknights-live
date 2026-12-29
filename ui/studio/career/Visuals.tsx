@@ -119,6 +119,9 @@ export function Piece({ unit: u, top = 0, size = 52 }: { unit: Unit; top?: numbe
   );
 }
 
+let chartsPromise: Promise<typeof import('./charts')> | null = null;
+const loadCharts = () => (chartsPromise ??= import('./charts'));
+
 type PlotProps = {
   className?: string;
   option: EChartsCoreOption;
@@ -156,7 +159,7 @@ export function Plot({ className = 'chart-box', option, pick, count = 0, highlig
         chart.resize();
         return;
       }
-      const { init } = await import('./charts');
+      const { init } = await loadCharts();
       if (closed || chart || !node.clientWidth || !node.clientHeight) return;
       chart = init(node);
       chartRef.current = chart;

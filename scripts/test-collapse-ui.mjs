@@ -6,7 +6,7 @@ import { buildSync } from 'esbuild';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const { outputFiles } = buildSync({
   absWorkingDir: root, bundle: true, write: false, platform: 'node', format: 'cjs',
-  tsconfig: 'tsconfig.ui.json', loader: { '.css': 'empty' }, external: ['preact/hooks'],
+  tsconfig: 'tsconfig.ui.json', loader: { '.css': 'empty' }, external: ['preact/hooks', 'preact/compat'],
   stdin: { resolveDir: root, loader: 'ts', contents: `
     export { OverlayApp } from './ui/overlay/OverlayApp';
     export { BoardProjectionLayer } from './ui/overlay/widgets/BoardProjectionLayer';
@@ -56,6 +56,7 @@ const hooks = {
   },
   useRef: initial => slots[cursor++] ??= { current: initial },
   useMemo: fn => fn(),
+  useCallback: fn => fn,
   useEffect(fn, deps) {
     const i = cursor++, state = slots;
     if (deps && state[i] && deps.length === state[i].deps?.length && deps.every((v, n) => v === state[i].deps[n])) return;
@@ -79,7 +80,11 @@ const hooks = {
 };
 const mod = {};
 new Function('module', 'require', 'window', 'document', outputFiles[0].text)(
-  mod, name => { assert.equal(name, 'preact/hooks'); return hooks; }, win, doc,
+  mod, name => {
+    if (name === 'preact/hooks') return hooks;
+    if (name === 'preact/compat') return { memo: comp => comp };
+    assert.fail(`unexpected import: ${name}`);
+  }, win, doc,
 );
 const { OverlayApp, BoardProjectionLayer, BossPredictWidget, RailApp, FullscreenTopBar, CollapseShortcut, ExpandShortcut, BanPoolWidget, EnemyWidget, normalize } = mod.exports;
 const overlay = [];

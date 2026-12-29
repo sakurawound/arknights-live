@@ -205,7 +205,7 @@ const last = () => messages.filter(m => m.topic === 'frame').at(-1).payload;
       },
     },
     './sim-service': {
-      SimWorkerHostClient: class { dispose() {} },
+      SimWorkerHostClient: class { prewarm() {} dispose() {} },
       SimService: class {
         get current() { return null; }
         get preferences() { return { enabled: false, seeds: 10 }; }
@@ -235,15 +235,15 @@ const last = () => messages.filter(m => m.topic === 'frame').at(-1).payload;
   assert.equal(createdWin.getBounds().width, 1280, 'Returning to career preserves width');
   assert(!ipc.has('review:open') && !ipc.has('review:ready'));
   assert(!ipc.has('damage:open') && !ipc.has('view:get'), 'Legacy damageWindow & windowLayout IPCs must be removed');
-  assert(ipc.has('updater:state') && ipc.has('updater:check') && ipc.has('updater:download') && ipc.has('updater:apply'), 'Updater IPCs must be registered');
+  assert(ipc.has('updater:state') && ipc.has('updater:check') && ipc.has('updater:open-url'), 'Read-only updater IPCs must be registered');
+  assert(!ipc.has('updater:download') && !ipc.has('updater:repair') && !ipc.has('updater:cancel') && !ipc.has('updater:apply'), 'Auto-update download/repair/cancel/apply IPCs must be removed');
   const initialUpdate = invoke('updater:state');
   assert.equal(initialUpdate?.status, 'idle', 'Dev mode should stay idle without unsolicited network check');
   assert.equal(await invoke('updater:open-url', 'file:///C:/evil.exe'), false, 'Non-HTTPS update URL must be rejected');
   assert.equal(await invoke('updater:open-url', 'javascript:alert(1)'), false, 'javascript: URL must be rejected');
   assert.equal(await invoke('updater:open-url', 'https://evil.example/fake.zip'), false, 'Unmatched HTTPS update URL must be rejected');
-  const cancelledIdle = await invoke('updater:cancel');
-  assert.equal(cancelledIdle?.status, 'idle', 'updater:cancel should return current state');
-  console.log('PASS Stage 3 Studio career/replay mode switch, deferred overlay start, updater IPC & legacy cleanup');
+  assert.equal(await invoke('updater:open-url', 'https://pan.quark.cn/s/allowed'), false, 'Non-GitHub URL must be rejected');
+  console.log('PASS Stage 3 Studio career/replay mode switch, deferred overlay start, read-only updater IPC & legacy cleanup');
   invoke('record:open', past); invoke('replay:seek', 200000);
   assert(last().marks.length > 5); assert(last().info);
   invoke('live:start', { hwnd: 'test' });
@@ -351,47 +351,19 @@ const last = () => messages.filter(m => m.topic === 'frame').at(-1).payload;
     constructor(opts) {
       super();
       this.opts = opts;
-      this.cancelCalls = 0;
-      this.clearDeferredCalls = 0;
+      this.checkCalls = 0;
       this.state = {
-        status: 'ready',
-        currentVersion: '0.3.0',
-        latestVersion: '0.3.1',
-        electronVersion: '45.3.2',
+        status: 'idle',
+        currentVersion: '0.4.0',
+        latestVersion: '0.4.1',
         releaseNotes: ['测试更新'],
-        filesTotal: 1,
-        filesDone: 1,
-        bytesTotal: 100,
-        bytesDone: 100,
-        percent: 100,
-        removedCount: 0,
-        portableZip: {
-          url: 'https://pan.quark.cn/s/allowed',
-          fallbackUrl: 'https://github.com/c-x-b/arknights-live/releases/tag/v0.3.1',
-        },
+        releaseUrl: 'https://github.com/c-x-b/arknights-live/releases/tag/v0.4.1',
       };
       fakeUpdaterInstance = this;
     }
     getState() { return { ...this.state }; }
     emitState(patch) { this.state = { ...this.state, ...patch }; this.emit('state', this.getState()); return this.getState(); }
-    async checkForUpdates() { return this.emitState({ status: 'available' }); }
-    async downloadUpdate() { return this.emitState({ status: 'ready', percent: 100 }); }
-    cancelDownload() { this.cancelCalls++; this.emitState({ status: 'available', percent: 0 }); }
-    clearDeferredReason() {
-      this.clearDeferredCalls++;
-      if (!this.state.deferredReason) return;
-      this.emitState({ deferredReason: undefined });
-    }
-    applyAndRestart() {
-      if (this.opts.isLiveActive?.()) {
-        const reason = '当前正在监听对局，请等待本局结束并停止监听后再重启更新';
-        this.emitState({ deferredReason: reason });
-        return { ok: false, deferred: true, reason };
-      }
-      this.emitState({ status: 'applying', deferredReason: undefined });
-      this.opts.quitApp?.();
-      return { ok: true };
-    }
+    async checkForUpdates() { this.checkCalls++; return this.emitState({ status: 'available' }); }
   }
   class UpdaterTrackedWindow extends FakeWindow {
     constructor(opts) {
@@ -424,7 +396,11 @@ const last = () => messages.filter(m => m.topic === 'frame').at(-1).payload;
       },
       dialog: { showSaveDialog: () => Promise.resolve({ canceled: true }) },
     },
-    './updater': { UpdaterService: FakeUpdaterService, isAllowedUpdateUrl: realUpdater.isAllowedUpdateUrl },
+    './updater': {
+      UpdaterService: FakeUpdaterService,
+      DEFAULT_GITHUB_RELEASES_PAGE_URL: realUpdater.DEFAULT_GITHUB_RELEASES_PAGE_URL,
+      isAllowedGitHubReleaseUrl: realUpdater.isAllowedGitHubReleaseUrl,
+    },
     '../live/session': { LiveSession: FakeUpdaterSession },
     '../live/windows': {},
     '../live/capture': { findCapturer: () => null, npcapPresent: () => false, etwAvailable: () => true, checkProcessElevated: async () => false },
@@ -449,7 +425,7 @@ const last = () => messages.filter(m => m.topic === 'frame').at(-1).payload;
       },
     },
     './sim-service': {
-      SimWorkerHostClient: class { dispose(immediate) { uSimDisposeArgs.push(Boolean(immediate)); } },
+      SimWorkerHostClient: class { prewarm() {} dispose(immediate) { uSimDisposeArgs.push(Boolean(immediate)); } },
       SimService: class {
         get current() { return null; }
         get preferences() { return { enabled: false, seeds: 10 }; }
@@ -472,17 +448,17 @@ const last = () => messages.filter(m => m.topic === 'frame').at(-1).payload;
   const uInvoke = (name, ...args) => uIpc.get(name)({}, ...args);
   assert(fakeUpdaterInstance, 'UpdaterService must be instantiated on app ready');
 
-  // 1) 'state' 事件转发到 Studio + updater:cancel 返回最新状态
-  const cancelledState = await uInvoke('updater:cancel');
-  assert.equal(fakeUpdaterInstance.cancelCalls, 1);
-  assert.equal(cancelledState.status, 'available');
+  // 1) 'state' 事件转发到 Studio + updater:check 触发只读查询
+  const checkedState = await uInvoke('updater:check');
+  assert.equal(fakeUpdaterInstance.checkCalls, 1);
+  assert.equal(checkedState.status, 'available');
   assert(uMsgs.some((m) => m.topic === 'updater:state' && m.payload.status === 'available'), 'state 事件必须转发到 updater:state 通道');
 
-  // 2) updater:open-url 严格校验白名单（仅允许当前 portableZip.url / fallbackUrl）
+  // 2) updater:open-url 严格校验白名单（仅允许官方 GitHub Releases 链接）
   assert.equal(await uInvoke('updater:open-url', 'https://evil.example/bad.zip'), false);
-  assert.equal(await uInvoke('updater:open-url', 'https://pan.quark.cn/s/allowed'), true);
-  assert.equal(await uInvoke('updater:open-url', 'https://github.com/c-x-b/arknights-live/releases/tag/v0.3.1'), true);
-  assert.deepEqual(openedUrls, ['https://pan.quark.cn/s/allowed', 'https://github.com/c-x-b/arknights-live/releases/tag/v0.3.1']);
+  assert.equal(await uInvoke('updater:open-url', 'https://pan.quark.cn/s/allowed'), false);
+  assert.equal(await uInvoke('updater:open-url', 'https://github.com/c-x-b/arknights-live/releases/tag/v0.4.1'), true);
+  assert.deepEqual(openedUrls, ['https://github.com/c-x-b/arknights-live/releases/tag/v0.4.1']);
 
   // 2b) app:open-link 仅允许白名单键 source / issues，拒绝任意 URL 与原型键
   openedUrls.length = 0;
@@ -498,33 +474,5 @@ const last = () => messages.filter(m => m.topic === 'frame').at(-1).payload;
   shellOpenError = new Error('no browser');
   assert.equal(await uInvoke('app:open-link', 'source'), false, 'shell.openExternal 异常时应安全返回 false');
   shellOpenError = null;
-
-  // 3) 监听中 apply 被延后；停止监听（finishLive）后自动清掉 deferredReason
-  await uInvoke('updater:download');
-  assert.equal(await uInvoke('live:start', { hwnd: 'test' }), true);
-  const sLive = uSessions.at(-1);
-  sLive.startGate.resolve();
-  await settle();
-  const deferredRes = await uInvoke('updater:apply');
-  assert.equal(deferredRes.ok, false);
-  assert.equal(deferredRes.deferred, true);
-  assert.equal(uQuitCalls, 0);
-  assert(uMsgs.some((m) => m.topic === 'updater:state' && Boolean(m.payload.deferredReason)));
-  await uInvoke('live:stop');
-  assert(fakeUpdaterInstance.clearDeferredCalls >= 1, 'finishLive 应清理过期的 deferredReason');
-  assert.equal(fakeUpdaterInstance.getState().deferredReason, undefined);
-
-  // 4) 空闲时 apply 同步销毁覆盖层、立刻杀死模拟器子进程、退出应用，并拒绝退出窗口期的新启动请求
-  const appliedRes = await uInvoke('updater:apply');
-  assert.equal(appliedRes.ok, true);
-  assert.equal(uOverlayDisposed, 1, 'quitApp 应同步销毁 OverlayController');
-  assert.deepEqual(uSimDisposeArgs, [true], 'quitApp 应同步立刻终止 SimWorkerHost 子进程');
-  assert.equal(uQuitCalls, 1);
-  const prevOvStarts = uOverlayStartCalls;
-  assert.throws(() => uInvoke('live:start', { hwnd: 'test' }), /正在更新退出/, '更新退出期间必须拒绝新的 live:start');
-  await uInvoke('overlay:start', { hwnd: 'test' });
-  await uInvoke('overlay:preview');
-  assert.equal(uOverlayStartCalls, prevOvStarts, '更新退出期间不得新启 overlay:start');
-  assert.equal(uOverlayPreviewCalls, 0, '更新退出期间不得新启 overlay:preview');
-  console.log('PASS updater main-process integration: state forwarding, URL whitelist, live-defer clear & immediate teardown on apply');
+  console.log('PASS read-only updater main-process integration: state forwarding & strict GitHub Releases URL whitelist');
 })().catch(e => { console.error(e); process.exitCode = 1; });

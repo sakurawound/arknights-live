@@ -439,128 +439,172 @@ export function bossOvertimeLoss(gd, gameSec, afterReal) {
   return gd.bossOvertimeDue(gameSec / GAME_SPEED * gd.combatTimeScale, afterReal);
 }
 
-/** 每帧同步推进两个半场。每段计算主动让出事件循环，取消后不再构建下一枚种子。 */
-export async function runBossPrediction(snapshot, ctx, mods, builder, {
-  cancelled = () => false, onResult = () => {}, onProgress, attachProbe,
-} = {}) {
-  const start = performance.now();
-  activateVersion(ctx, mods);
-  const plan = prepareBoss(snapshot, ctx, mods, builder);
-  const { gd, poolHp, participants, expected } = plan;
+function runBossSeedCore(plan, snapshot, seed, ctx, mods, builder, { attachProbe, onProgress, cancelled = () => false }) {
   const pid = `seat-${snapshot.seat}`;
-  const totals = [];
-  const units = new Map();
-  let kills = 0, killTime = 0, errors = 0;
+  const { gd, poolHp, participants, expected } = plan;
   const overtimeAt = gd.bossLevelTime(plan.round) || gd.bossOvertimeAfterReal;
   const maxTime = gd.bossOvertimeDrainReal > 0
     ? (overtimeAt + Math.ceil(plan.teamLp / gd.bossOvertimeDrainReal) + 1) * GAME_SPEED : 300;
+  const seedBase = 2003 + (seed - 1) * 131;
+  const pool = new mods.SharedBossPool(poolHp);
+  const units = new Map();
   const noteUnit = (uid, name) => {
-    if (!units.has(uid)) units.set(uid, { uid, name, damage: 0, deaths: 0, deadSeeds: 0 });
+    if (!units.has(uid)) units.set(uid, { uid, name, damage: 0, deaths: 0, deadInSeed: false });
     return units.get(uid);
   };
-  let firstDurationSec = 0;
-  for (let seeds = 1; seeds <= 2; seeds++) {
-    await yieldToHost();
-    if (cancelled()) return null;
-    activateVersion(ctx, mods);
-    const seedBase = 2003 + (seeds - 1) * 131;
-    const pool = new mods.SharedBossPool(poolHp);
-    let lpLoss = 0;
-    const deadInSeed = new Set();
-    const pendingDeaths = new Set();
-    const settlePendingDeaths = () => {
-      if (!pendingDeaths.size) return;
-      for (const unit of pendingDeaths) {
-        // step 结束后复核：排除阿戈尔 5 免费复活、不屈免死、切换备战席/消解空间离场替换。
-        if (!unit.alive && !unit.removed && !unit.mem?.indomPending) {
-          noteUnit(unit.uid, unit.name || unit.defId).deaths++;
-          deadInSeed.add(unit.uid);
-        }
+  let lpLoss = 0;
+  const pendingDeaths = new Set();
+  const settlePendingDeaths = () => {
+    if (!pendingDeaths.size) return;
+    for (const unit of pendingDeaths) {
+      // step 结束后复核：排除阿戈尔 5 免费复活、不屈免死、切换备战席/消解空间离场替换。
+      if (!unit.alive && !unit.removed && !unit.mem?.indomPending) {
+        const entry = noteUnit(unit.uid, unit.name || unit.defId);
+        entry.deaths++;
+        entry.deadInSeed = true;
       }
-      pendingDeaths.clear();
-    };
-    const battles = plan.fields.map(field => {
-      const { battle, builtPlayers } = createBossField(ctx, mods, builder, {
-        ...plan, ...field, seedBase, pool, battleId: `boss:R${plan.round}:b${field.gi + 1}:${seedBase}`,
-      });
-      const ownPlayer = builtPlayers.find(p => p.playerId === pid);
-      if (ownPlayer) {
-        for (const { uid, name } of ownPlayer.unitMetaByUid.values()) noteUnit(uid, name);
-        if (!ownPlayer.unitMetaByUid.size) throw new Error('没有可推演的场上干员');
-        battle.on('death', (ev) => {
-          const { unit, reason, killer } = ev;
-          // 友方献祭/开局吞噬、切换备战席、主动撤退与不屈免死不计入阵亡风险；
-          // 同步校验 !unit.alive && !unit.removed 并以 Set 去重，推迟到当前 step 末复核以覆盖同帧延迟复活/替换。
-          if (
-            reason === 'killed' &&
-            killer?.side !== 'ally' &&
-            !ev.revivedBy &&
-            !unit?.mem?.indomPending &&
-            unit && !unit.alive && !unit.removed &&
-            unit.kind === 'op' &&
-            unit.ownerId === pid &&
-            Number.isSafeInteger(unit.uid)
-          ) {
-            pendingDeaths.add(unit);
-          }
-        }, { priority: -900, owner: 'prediction' });
-        attachProbe?.(battle, pid, seeds);
-      }
-      // 与 MatchBoss 的各半场漏怪、领袖扣血、全队加时共用生命规则一致。
-      battle.on('enemyLeak', ({ enemy }) => {
-        if (enemy) lpLoss += Number.isFinite(enemy.lpr) && enemy.lpr >= 0 ? enemy.lpr : 1;
-      });
-      battle.on('lpLoss', ({ amount }) => { if (amount > 0) lpLoss += amount; });
-      return battle;
+    }
+    pendingDeaths.clear();
+  };
+  const battles = plan.fields.map(field => {
+    const { battle, builtPlayers } = createBossField(ctx, mods, builder, {
+      ...plan, ...field, seedBase, pool, battleId: `boss:R${plan.round}:b${field.gi + 1}:${seedBase}`,
     });
-    let gameSec = 0, ticks = 0, nextProgress = start + 100;
-    while (pool.hp > 0 && gameSec < maxTime && battles.some(b => !b.finished)) {
-      for (const b of battles) {
-        if (!b.finished) b.step();
-        gameSec = Math.max(gameSec, b.time);
-      }
-      settlePendingDeaths();
-      if (lpLoss + bossOvertimeLoss(gd, gameSec, overtimeAt) >= plan.teamLp) break;
-      if (++ticks % 24 === 0) {
-        await yieldToHost();
-        if (cancelled()) return null;
-        // 长局首遍先回传已经算完的时间段，禁止按前几秒 DPS 外推整场。
-        if (seeds === 1 && onProgress && performance.now() >= nextProgress) {
-          nextProgress = performance.now() + 250;
-          onProgress({
-            seconds: Math.floor(gameSec / GAME_SPEED),
-            damage: Math.round(pool.byPlayer.get(pid) ?? 0),
-            remaining: Math.round(100 * pool.hp / poolHp),
-          });
+    const ownPlayer = builtPlayers.find(p => p.playerId === pid);
+    if (ownPlayer) {
+      for (const { uid, name } of ownPlayer.unitMetaByUid.values()) noteUnit(uid, name);
+      if (!ownPlayer.unitMetaByUid.size) throw new Error('没有可推演的场上干员');
+      battle.on('death', (ev) => {
+        const { unit, reason, killer } = ev;
+        // 友方献祭/开局吞噬、切换备战席、主动撤退与不屈免死不计入阵亡风险；
+        // 同步校验 !unit.alive && !unit.removed 并以 Set 去重，推迟到当前 step 末复核以覆盖同帧延迟复活/替换。
+        if (
+          reason === 'killed' &&
+          killer?.side !== 'ally' &&
+          !ev.revivedBy &&
+          !unit?.mem?.indomPending &&
+          unit && !unit.alive && !unit.removed &&
+          unit.kind === 'op' &&
+          unit.ownerId === pid &&
+          Number.isSafeInteger(unit.uid)
+        ) {
+          pendingDeaths.add(unit);
         }
-        activateVersion(ctx, mods);
+      }, { priority: -900, owner: 'prediction' });
+      attachProbe?.(battle, pid, seed);
+    }
+    // 与 MatchBoss 的各半场漏怪、领袖扣血、全队加时共用生命规则一致。
+    battle.on('enemyLeak', ({ enemy }) => {
+      if (enemy) lpLoss += Number.isFinite(enemy.lpr) && enemy.lpr >= 0 ? enemy.lpr : 1;
+    });
+    battle.on('lpLoss', ({ amount }) => { if (amount > 0) lpLoss += amount; });
+    return battle;
+  });
+
+  return {
+    pid, poolHp, participants, expected, overtimeAt, maxTime, pool, battles, units,
+    noteUnit, settlePendingDeaths,
+    getLpLoss: () => lpLoss,
+    buildOutput(gameSec) {
+      let errors = 0;
+      for (const b of battles) {
+        errors += b.errorCount || 0;
+        for (const row of b.leaderHits()) {
+          if (row.pid === pid) noteUnit(row.uid, ctx.raw.chess[row.chess]?.name ?? row.chess).damage += row.dmg;
+        }
+      }
+      const killed = pool.hp <= 0;
+      return {
+        seed,
+        poolHp,
+        participants,
+        expected,
+        durationSec: Number((gameSec / GAME_SPEED).toFixed(1)),
+        totalDamage: Math.round(pool.byPlayer.get(pid) ?? 0),
+        killed,
+        killSec: killed ? gameSec / GAME_SPEED : 0,
+        errors,
+        units: [...units.values()],
+      };
+    },
+    emitProgress(gameSec) {
+      onProgress?.({
+        seconds: Math.floor(gameSec / GAME_SPEED),
+        damage: Math.round(pool.byPlayer.get(pid) ?? 0),
+        remaining: Math.round(100 * pool.hp / poolHp),
+      });
+    },
+    cancelled,
+  };
+}
+
+/** 同步执行单枚 Boss 预测种子（供 Worker 线程并行执行，零让出开销）。 */
+export function runBossSingleSeed(snapshot, seed, ctx, mods, builder, {
+  attachProbe, onProgress, cancelled = () => false,
+} = {}) {
+  const start = performance.now();
+  if (cancelled()) return null;
+  activateVersion(ctx, mods);
+  const plan = prepareBoss(snapshot, ctx, mods, builder);
+  const runner = runBossSeedCore(plan, snapshot, seed, ctx, mods, builder, { attachProbe, onProgress, cancelled });
+  let gameSec = 0, ticks = 0, nextProgress = start + 100;
+  while (runner.pool.hp > 0 && gameSec < runner.maxTime && runner.battles.some(b => !b.finished)) {
+    for (const b of runner.battles) {
+      if (!b.finished) b.step();
+      gameSec = Math.max(gameSec, b.time);
+    }
+    runner.settlePendingDeaths();
+    if (runner.getLpLoss() + bossOvertimeLoss(plan.gd, gameSec, runner.overtimeAt) >= plan.teamLp) break;
+    if (++ticks % 32 === 0) {
+      if (cancelled()) return null;
+      if (seed === 1 && onProgress && performance.now() >= nextProgress) {
+        nextProgress = performance.now() + 250;
+        runner.emitProgress(gameSec);
       }
     }
-    settlePendingDeaths();
-    if (cancelled()) return null;
-    if (seeds === 1) firstDurationSec = Number((gameSec / GAME_SPEED).toFixed(1));
-    for (const uid of deadInSeed) {
-      const u = units.get(uid);
-      if (u) u.deadSeeds++;
-    }
-    totals.push(Math.round(pool.byPlayer.get(pid) ?? 0));
-    if (pool.hp <= 0) {
+  }
+  runner.settlePendingDeaths();
+  if (cancelled()) return null;
+  return runner.buildOutput(gameSec);
+}
+
+/** 按 seed 升序合并 1 枚（partial）或 2 枚（final）Boss 预测种子结果。 */
+export function mergeBossSeedResults(seedResults, { elapsedMs = 0, limits, probeUnavailable, probeErrors } = {}) {
+  const list = [...seedResults].filter(Boolean).sort((a, b) => a.seed - b.seed);
+  if (!list.length) return null;
+  const seed1 = list.find(r => r.seed === 1) ?? list[0];
+  const { poolHp, participants, expected } = seed1;
+  const seeds = list.length;
+  const totals = [];
+  const units = new Map();
+  let kills = 0, killTime = 0, errors = 0;
+  for (const r of list) {
+    totals.push(r.totalDamage);
+    if (r.killed) {
       kills++;
-      killTime += gameSec / GAME_SPEED;
+      killTime += r.killSec;
     }
-    for (const b of battles) {
-      errors += b.errorCount || 0;
-      for (const row of b.leaderHits()) {
-        if (row.pid === pid) noteUnit(row.uid, ctx.raw.chess[row.chess]?.name ?? row.chess).damage += row.dmg;
+    errors += r.errors || 0;
+    for (const u of r.units) {
+      let agg = units.get(u.uid);
+      if (!agg) {
+        agg = { uid: u.uid, name: u.name, damage: 0, deaths: 0, deadSeeds: 0 };
+        units.set(u.uid, agg);
       }
+      agg.damage += u.damage;
+      agg.deaths += u.deaths;
+      if (u.deadInSeed) agg.deadSeeds++;
     }
-    const boss = {
-      poolHp, participants, expected, seeds, errors, kills,
-      durationSec: firstDurationSec || undefined,
-      killSec: kills ? Number((killTime / kills).toFixed(1)) : null,
-      minDamage: Math.min(...totals), maxDamage: Math.max(...totals),
-      meanDamage: Math.round(totals.reduce((a, b) => a + b, 0) / seeds),
-      units: [...units.values()].map(u => ({
+  }
+  return {
+    poolHp, participants, expected, seeds, errors, kills,
+    durationSec: seed1.durationSec || undefined,
+    killSec: kills ? Number((killTime / kills).toFixed(1)) : null,
+    minDamage: Math.min(...totals),
+    maxDamage: Math.max(...totals),
+    meanDamage: Math.round(totals.reduce((a, b) => a + b, 0) / seeds),
+    units: [...units.values()]
+      .map(u => ({
         uid: u.uid,
         name: u.name,
         damage: Math.round(u.damage / seeds),
@@ -568,10 +612,51 @@ export async function runBossPrediction(snapshot, ctx, mods, builder, {
         avgDeaths: Number((u.deaths / seeds).toFixed(2)),
         deathRate: Math.round((u.deadSeeds / seeds) * 100),
       }))
-        .sort((a, b) => b.damage - a.damage || a.uid - b.uid),
-      elapsedMs: Math.round(performance.now() - start),
-    };
-    onResult(boss, seeds === 1);
-    if (seeds === 2) return boss;
+      .sort((a, b) => b.damage - a.damage || a.uid - b.uid),
+    elapsedMs: Math.round(elapsedMs),
+    ...(limits !== undefined ? { limits } : {}),
+    ...(probeUnavailable !== undefined ? { probeUnavailable } : {}),
+    ...(probeErrors !== undefined ? { probeErrors } : {}),
+  };
+}
+
+/** 每帧同步推进两个半场。每段计算主动让出事件循环，取消后不再构建下一枚种子。 */
+export async function runBossPrediction(snapshot, ctx, mods, builder, {
+  cancelled = () => false, onResult = () => {}, onProgress, attachProbe,
+} = {}) {
+  const start = performance.now();
+  activateVersion(ctx, mods);
+  const plan = prepareBoss(snapshot, ctx, mods, builder);
+  const results = [];
+  for (let seed = 1; seed <= 2; seed++) {
+    await yieldToHost();
+    if (cancelled()) return null;
+    activateVersion(ctx, mods);
+    const runner = runBossSeedCore(plan, snapshot, seed, ctx, mods, builder, { attachProbe, onProgress, cancelled });
+    let gameSec = 0, ticks = 0, nextProgress = start + 100;
+    while (runner.pool.hp > 0 && gameSec < runner.maxTime && runner.battles.some(b => !b.finished)) {
+      for (const b of runner.battles) {
+        if (!b.finished) b.step();
+        gameSec = Math.max(gameSec, b.time);
+      }
+      runner.settlePendingDeaths();
+      if (runner.getLpLoss() + bossOvertimeLoss(plan.gd, gameSec, runner.overtimeAt) >= plan.teamLp) break;
+      if (++ticks % 24 === 0) {
+        await yieldToHost();
+        if (cancelled()) return null;
+        // 长局首遍先回传已经算完的时间段，禁止按前几秒 DPS 外推整场。
+        if (seed === 1 && onProgress && performance.now() >= nextProgress) {
+          nextProgress = performance.now() + 250;
+          runner.emitProgress(gameSec);
+        }
+        activateVersion(ctx, mods);
+      }
+    }
+    runner.settlePendingDeaths();
+    if (cancelled()) return null;
+    results.push(runner.buildOutput(gameSec));
+    const boss = mergeBossSeedResults(results, { elapsedMs: performance.now() - start });
+    onResult(boss, seed === 1);
+    if (seed === 2) return boss;
   }
 }

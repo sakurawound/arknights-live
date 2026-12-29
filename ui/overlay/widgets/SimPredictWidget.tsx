@@ -1,6 +1,8 @@
+import { useRef } from 'preact/hooks';
 import { formatCapBonds, predictedLayerTotals } from '@shared/predicted-layers';
 import { BountyVerdict, CapBoostBadge, CapSplitBadge } from '@shared/SimInsights';
 import type { SimViewState, ViewState } from '@shared/types';
+import { advanceDeltaTracker, computeBoardLineupSig, formatSimDelta, simSnapOf, type DeltaTrackerState, type SimDeltaSnap } from './sim-delta';
 
 interface Props {
   state: ViewState;
@@ -47,6 +49,18 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
   const totalList = predictedLayerTotals(isTeammate ? null : state.predictedLayers, res?.layerGains);
   const unitLayerStats = res?.unitLayerStats ?? [];
 
+  const deltaRef = useRef<DeltaTrackerState<SimDeltaSnap, NonNullable<SimViewState['result']>> | null>(null);
+  let simDelta = null;
+  if (res && !isRunning && !sim?.stale && !isError) {
+    const contextKey = `${res.round}:${res.seat}:${res.isFutureWave ? 1 : 0}`;
+    const sig = computeBoardLineupSig(state, res.seat);
+    const snap = simSnapOf(res);
+    deltaRef.current = advanceDeltaTracker(deltaRef.current, contextKey, res, sig, snap);
+    simDelta = formatSimDelta(deltaRef.current.previous, deltaRef.current.current.snap);
+  } else if (res && (deltaRef.current?.contextKey !== `${res.round}:${res.seat}:${res.isFutureWave ? 1 : 0}`)) {
+    deltaRef.current = null;
+  }
+
   return (
     <div class={`ov-card ${accent} ov-card-pad ov-pred-card${isTeammate ? ' is-teammate' : ''}`}>
       {isTeammate && targetSeat != null && (
@@ -63,6 +77,11 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
             <span class={res.bountySummary ? 'ov-badge mono' : 'ov-verdict mono'} style={{ color: verdictColor }}>
               {isClear ? '0 漏' : `漏 ${res.meanLeaks}`}
             </span>
+            {simDelta && (
+              <span class={`ov-sim-delta mono is-${simDelta.tone}`} title={simDelta.title}>
+                {simDelta.text}
+              </span>
+            )}
             <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
               {!res.bountySummary && !isClear && (
                 <span class={`ov-badge mono ${leakPct <= 30 ? 'ov-badge-amber' : 'ov-badge-rose'}`}>
@@ -74,7 +93,11 @@ export function SimPredictWidget({ state, sim, assetsBase, unlocked, onRerun, on
                 style={{ fontSize: '11px', color: isError ? 'var(--ak-rose)' : undefined }}
                 title={isError ? sim?.error || '追加采样失败' : undefined}
               >
-                {isRunning ? '重算…' : isError ? '追加失败' : `${res.seeds}遍`}
+                {isRunning
+                  ? (sim && sim.seeds > res.seeds && !sim.stale ? `${res.seeds}/${sim.seeds}遍…` : '重算…')
+                  : isError
+                    ? '追加失败'
+                    : `${res.seeds}遍`}
               </span>
               <button
                 type="button"
