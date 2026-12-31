@@ -59,7 +59,7 @@ if (queue.length) {
     try {
       const rec = readRecord(file);
       if (!rec.frames.length) throw new Error('empty');
-      const rev = buildMatchReview(rec, chess);
+      const rev = buildMatchReview(rec, chess, undefined, { briefOnly: true });
       if (!rev.rounds.length) throw new Error('missing rounds');
       const brief = briefFromReview(rev);
       const item = { ...brief, sameBuild: false };

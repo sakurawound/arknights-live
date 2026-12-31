@@ -717,12 +717,25 @@ try {
   board[0].loadout = { ...board[0].loadout, charType: 999 };
   probe({ board });
   probe({}, true);
+  // 规范排序与去噪：bonds 乱序、刷商店 funds/shopLevel/roundStats.refreshes 变化、无关备战席变化应直接命中缓存
+  probe({
+    bonds: [...(base.bonds || [])].reverse(),
+    funds: (base.funds || 0) + 99,
+    shopLevel: (base.shopLevel || 1) + 1,
+    roundStats: { ...(base.roundStats || {}), refreshes: 7, buys: 3 },
+  }, true);
+  // 装备天师古鼎时 gainedChess 变动必须触发重算
+  const guDingBoard = structuredClone(base.board);
+  guDingBoard[0].items = [...(guDingBoard[0].items || []), 'chess_item_6_03_e'];
+  probe({ board: guDingBoard, roundStats: { ...(base.roundStats || {}), gainedChess: 1 } });
+  probe({ board: guDingBoard, roundStats: { ...(base.roundStats || {}), gainedChess: 2 } });
   svc.reset();
-  for (let funds = 0; funds < 32; funds++) probe({ funds });
-  probe({ funds: 0 }, true);
-  probe({ funds: 32 });
-  probe({ funds: 0 }, true);
-  probe({ funds: 1 });
+  const makeLayerCase = (layers) => ({ bonds: [{ id: 'yanShip', count: 6, active: true, layers }] });
+  for (let i = 0; i < 64; i++) probe(makeLayerCase(i));
+  probe(makeLayerCase(0), true);
+  probe(makeLayerCase(64));
+  probe(makeLayerCase(0), true);
+  probe(makeLayerCase(1));
   svc.setPreferences({ enabled: false });
   assert.equal(svc.resultCache.size, 0);
   svc.host.run = run;

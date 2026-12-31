@@ -66,6 +66,13 @@ export interface BoardQuad {
   bottomLeft: Point2D;
 }
 
+export interface OperatorRangeEntry {
+  grid: Array<[number, number]>;
+  canHitFly: boolean;
+}
+
+export type OperatorRangeMap = Record<string, OperatorRangeEntry>;
+
 export interface OverlayPreferences {
   enabled: boolean;
   railEnabled: boolean;
@@ -76,6 +83,8 @@ export interface OverlayPreferences {
   /** 面板底色的不透明度（0~1）；null 用各面板的原始设计值。 */
   panelOpacity: number | null;
   drawerPercent: number;
+  /** 关闭悬浮窗背景毛玻璃（backdrop-filter），降低全屏透明窗口 GPU 合成占用。 */
+  disableBackdropBlur?: boolean;
   disabledWidgets: Partial<Record<WidgetId, boolean>>;
   positionOverrides: Partial<Record<OverlayPhase, Partial<Record<WidgetId, { x: number; y: number }>>>>;
   scaleOverrides: Partial<Record<OverlayPhase, Partial<Record<WidgetId, number>>>>;
@@ -160,9 +169,10 @@ export interface OverlayBridgeApi {
   setHoverInteractive?: (on: boolean) => Promise<void>;
   setDrawerOpen?: (on: boolean) => Promise<void>;
   openStudio: () => Promise<void>;
-  openModal?: (tab: 'sim' | 'team' | 'attr' | null) => Promise<void>;
+  openModal?: (tab: 'sim' | 'team' | 'attr' | 'boss' | null) => Promise<void>;
   addMark: (note?: string) => Promise<unknown>;
   routeData: () => Promise<unknown>;
+  operatorRanges?: () => Promise<OperatorRangeMap>;
   terrainMap: (levelId: string, stage: string) => Promise<unknown>;
   simRun: (req?: { seat?: number; targetRound?: number; seeds?: number; force?: boolean }) => Promise<SimViewState>;
   onFrame: (cb: (payload: OverlayFramePayload) => void) => () => void;
@@ -170,7 +180,7 @@ export interface OverlayBridgeApi {
   onStatus: (cb: (status: OverlayRuntimeStatus) => void) => () => void;
   onPreferences: (cb: (prefs: OverlayPreferences) => void) => () => void;
   onCursor?: (cb: (pos: { x: number; y: number; inside: boolean }) => void) => () => void;
-  onModal?: (cb: (payload: { tab: 'sim' | 'team' | 'attr' | null }) => void) => () => void;
+  onModal?: (cb: (payload: { tab: 'sim' | 'team' | 'attr' | 'boss' | null }) => void) => () => void;
   onWavePlanToggle?: (cb: () => void) => () => void;
   onDrawerToggle?: (cb: () => void) => () => void;
   onEscape?: (cb: () => void) => () => void;

@@ -21,8 +21,7 @@ import type { SimPreferences } from '../../src/main/sim-service';
 import type { VideoPreferences } from '../../src/live/video-prefs';
 import {
   INITIAL_UPDATER_UI_STATE,
-  reduceUpdaterApplyResult,
-  reduceUpdaterDownloadResult,
+  reduceUpdaterCheckResult,
   reduceUpdaterStatePush,
   type UpdaterBannerUiState,
 } from '@shared/updater-ui';
@@ -125,6 +124,7 @@ export function StudioApp() {
 
   const [routeData, setRouteData] = useState<unknown>(null);
   const [terrainBundle, setTerrainBundle] = useState<TerrainBundle | null>(null);
+  const [bossTerrainBundle, setBossTerrainBundle] = useState<TerrainBundle | null>(null);
 
   const refreshLiveSources = useCallback(
     async (opts?: { backend?: CaptureBackend; force?: boolean }) => {
@@ -302,6 +302,26 @@ export function StudioApp() {
     };
   }, [api, state?.mapId, mapStage]);
 
+  // 预加载当前地图（未开局时默认 m01）的 Boss 阶段地形底图，供顶栏与棋盘 Boss 路线图即时使用
+  const bossMapId = state?.mapId || 'act3autochess_m01';
+  useEffect(() => {
+    if (!api?.terrainMap) {
+      setBossTerrainBundle(null);
+      return;
+    }
+    let alive = true;
+    void api.terrainMap(bossMapId, 'boss').then((bundle) => {
+      if (!alive) return;
+      const b = bundle as TerrainBundle | null;
+      setBossTerrainBundle(b && b.image?.w > 0 && Array.isArray(b.cells) ? b : null);
+    }).catch(() => {
+      if (alive) setBossTerrainBundle(null);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [api, bossMapId]);
+
   // 回放模式下空格播放/暂停
   useEffect(() => {
     if (mode !== 'replay' || !api) return;
@@ -442,71 +462,30 @@ export function StudioApp() {
 
   const handleUpdateCheck = async () => {
     if (!api?.updaterCheck) return;
-    setUpdateUi((prev) => ({ ...prev, applyError: '', dismissedKey: '', showErrorBar: false }));
+    setUpdateUi((prev) => ({ ...prev, openError: '', dismissedKey: '', showErrorBar: true }));
     try {
       const st = await api.updaterCheck();
-      if (st) setUpdateUi((prev) => reduceUpdaterStatePush(prev, st));
+      if (st) setUpdateUi((prev) => reduceUpdaterCheckResult(prev, st));
     } catch (err) {
       const msg = err instanceof Error ? err.message : '检查更新失败，请稍后重试';
-      setUpdateUi((prev) =>
-        prev.updateState ? { ...prev, updateState: { ...prev.updateState, status: 'error', error: msg } } : prev,
-      );
-    }
-  };
-
-  const handleUpdateDownload = async (repair = false) => {
-    const start = repair ? api?.updaterRepair : api?.updaterDownload;
-    if (!start) return;
-    setUpdateUi((prev) => ({ ...prev, applyError: '', dismissedKey: '', showErrorBar: true }));
-    try {
-      const st = await start();
-      if (st) setUpdateUi((prev) => reduceUpdaterDownloadResult(prev, st));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '下载更新失败，请稍后重试';
       setUpdateUi((prev) => ({
         ...prev,
-        updateState: prev.updateState ? { ...prev.updateState, status: 'error', error: msg } : prev.updateState,
+        updateState: prev.updateState
+          ? { ...prev.updateState, status: 'error', error: msg }
+          : { status: 'error', currentVersion: appInfo?.version ?? '0.0.0', releaseNotes: [], releaseUrl: 'https://github.com/c-x-b/arknights-live/releases', error: msg },
         showErrorBar: true,
       }));
     }
   };
 
-  const handleUpdateCancel = async () => {
-    if (!api?.updaterCancel) return;
-    setUpdateUi((prev) => ({ ...prev, showErrorBar: false }));
-    try {
-      const st = await api.updaterCancel();
-      if (st) setUpdateUi((prev) => reduceUpdaterStatePush(prev, st));
-    } catch {
-      /* 忽略取消时的 IPC 异常 */
-    }
-  };
-
-  const handleUpdateApply = async () => {
-    if (!api?.updaterApply) return;
-    setUpdateUi((prev) => ({ ...prev, applyError: '', showErrorBar: true }));
-    try {
-      const res = await api.updaterApply();
-      if (res && !res.ok) {
-        const latest = await api.updaterState?.().catch(() => null);
-        setUpdateUi((prev) => reduceUpdaterApplyResult(prev, res, latest ?? null));
-      } else if (res?.ok) {
-        setUpdateUi((prev) => reduceUpdaterApplyResult(prev, res, prev.updateState));
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '启动更新程序失败';
-      setUpdateUi((prev) => ({ ...prev, applyError: msg, showErrorBar: prev.updateState?.status === 'error' }));
-    }
-  };
-
-  const handleUpdateOpenUrl = (url: string) => {
-    setUpdateUi((prev) => ({ ...prev, applyError: '' }));
+  const handleUpdateOpenUrl = (url?: string) => {
+    setUpdateUi((prev) => ({ ...prev, openError: '' }));
     void api?.updaterOpenUrl?.(url)
       .then((opened) => {
-        if (!opened) setUpdateUi((prev) => ({ ...prev, applyError: '无法打开该下载链接，请重新检查更新后再试' }));
+        if (!opened) setUpdateUi((prev) => ({ ...prev, openError: '无法打开该 GitHub 链接，请手动访问仓库 Releases 页面' }));
       })
       .catch(() => {
-        setUpdateUi((prev) => ({ ...prev, applyError: '打开外部下载链接失败，请手动复制或稍后重试' }));
+        setUpdateUi((prev) => ({ ...prev, openError: '打开外部浏览器失败，请手动访问 GitHub Releases 页面' }));
       });
   };
 
@@ -562,14 +541,10 @@ export function StudioApp() {
     simPrefs,
     onSimPrefsPatch: (p) => void handleSimPrefsPatch(p),
     updateState: updateUi.updateState,
-    updateApplyError: updateUi.applyError,
+    updateOpenError: updateUi.openError,
     dismissedUpdateKey: updateUi.dismissedKey,
     showUpdateErrorBar: updateUi.showErrorBar,
-    onRepair: () => void handleUpdateDownload(true),
     onUpdateCheck: () => void handleUpdateCheck(),
-    onUpdateDownload: () => void handleUpdateDownload(),
-    onUpdateCancel: () => void handleUpdateCancel(),
-    onUpdateApply: () => void handleUpdateApply(),
     onUpdateOpenUrl: handleUpdateOpenUrl,
     onDismissUpdate: (key) => setUpdateUi((prev) => ({ ...prev, dismissedKey: key })),
     onDismissUpdateError: () => setUpdateUi((prev) => ({ ...prev, showErrorBar: false })),
@@ -589,6 +564,10 @@ export function StudioApp() {
           onReplay={handleReplay}
           boardFile={viewSource === 'replay' ? activeRecordFile : null}
           onCloseBoard={closeBoard}
+          assetsBase={assetsBase}
+          routeData={routeData}
+          bossTerrainBundle={bossTerrainBundle}
+          liveState={state}
           board={
             mode === 'replay' && (
               <ReplayView
@@ -611,6 +590,7 @@ export function StudioApp() {
                 listening={listening}
                 sim={sim}
                 terrainBundle={terrainBundle}
+                bossTerrainBundle={bossTerrainBundle}
                 routeData={routeData}
                 devMode={effectiveDevMode}
                 onOpenReview={() => {

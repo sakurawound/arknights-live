@@ -15,6 +15,7 @@ export interface HoveredEnemyTarget {
   enemyId: string;
   name: string;
   isBounty?: boolean;
+  isBoss?: boolean;
   round?: number;
 }
 
@@ -29,6 +30,7 @@ interface Props {
   toggleSignal?: number;
   onHoverEnemy: (target: HoveredEnemyTarget | null) => void;
   onExpandedChange?: (info: { expanded: boolean; twoCols: boolean }) => void;
+  onOpenBossRoute?: (ctx: { round: 14 | 15; bossId?: string | null }) => void;
 }
 
 function fmtElapsed(sec: number): string {
@@ -48,6 +50,7 @@ export function EnemyWidget({
   toggleSignal = 0,
   onHoverEnemy,
   onExpandedChange,
+  onOpenBossRoute,
 }: Props) {
   const [expandState, setExpandState] = useState(INITIAL_ENEMY_EXPAND_STATE);
   const [combatStartAt, setCombatStartAt] = useState<number | null>(null);
@@ -184,7 +187,21 @@ export function EnemyWidget({
     return (
       <div class="ov-boss-strip">
         {bossList.map((b) => (
-          <div key={`${b.hidden ? 'h' : 'n'}-${b.id}`} class={`ov-boss-chip ${b.hidden ? 'is-hidden' : ''}`} title={`${b.hidden ? 'R15 隐秘首领' : 'R14 常规首领'} · ${b.name}`}>
+          <div
+            key={`${b.hidden ? 'h' : 'n'}-${b.id}`}
+            class={`ov-boss-chip ${b.hidden ? 'is-hidden' : ''}`}
+            data-direct-click={onOpenBossRoute ? '1' : undefined}
+            style={onOpenBossRoute ? { cursor: 'pointer' } : undefined}
+            title={`${b.hidden ? 'R15 隐秘首领' : 'R14 常规首领'} · ${b.name}${onOpenBossRoute ? '（点击查看 Boss 路线图）' : ''}`}
+            onClick={
+              onOpenBossRoute
+                ? (ev) => {
+                    ev.stopPropagation();
+                    onOpenBossRoute({ round: b.hidden ? 15 : 14, bossId: b.id });
+                  }
+                : undefined
+            }
+          >
             {b.enemyId && renderIcon(b.enemyId, b.name, false, 'ov-boss-icon')}
             <span class="ov-boss-name">{b.name}</span>
           </div>
@@ -251,29 +268,67 @@ export function EnemyWidget({
     );
   }
 
+  const rowProps = (enemyId: string, name: string, isBounty: boolean, targetRound = state.round, isBoss = false) => ({
+    'data-enemy-id': enemyId,
+    'data-enemy-name': name,
+    'data-enemy-bounty': isBounty ? '1' : '0',
+    'data-enemy-boss': isBoss ? '1' : '0',
+    'data-enemy-round': String(targetRound),
+    onMouseEnter: () => onHoverEnemy({ enemyId, name, isBounty, isBoss, round: targetRound }),
+    onMouseLeave: () => onHoverEnemy(null),
+  });
+
   if (spec.variant === 'boss_hint') {
+    const curRound: 14 | 15 = state.round === 15 ? 15 : 14;
+    const activeBoss =
+      state.boss?.round === curRound
+        ? { id: state.boss.id, name: state.boss.name, enemyId: state.boss.enemyId }
+        : curRound === 15
+          ? state.plannedBosses?.hidden ?? null
+          : state.plannedBosses?.normal ?? null;
+    const bossEnemies = (wave?.enemies ?? []).slice(0, 8);
     return (
       <div class="ov-card accent-cyan ov-card-pad">
         {renderBossHeader()}
         <div class="ov-row">
-          <span class="ov-title">R{state.round} 首领</span>
-          <span class="ov-badge ov-badge-cyan">{state.boss?.name || '待同步'}</span>
+          <span class="ov-title">R{curRound} 首领敌情</span>
+          <span class="ov-badge ov-badge-cyan">{activeBoss?.name || '待同步'}</span>
         </div>
-        <div class="ov-muted" style={{ marginTop: '4px', fontSize: '12px' }}>
-          {wave?.total ? `伴随波次：${wave.total} 只` : '等待开战同步血池与伴随波次'}
-        </div>
+        {activeBoss?.enemyId && (
+          <div
+            class={`ov-enemy-row ${hovered?.isBoss && hovered.enemyId === activeBoss.enemyId ? 'is-hover' : ''}`}
+            style={{ marginTop: '5px', borderLeft: '2px solid #fbbf24', paddingLeft: '5px' }}
+            {...rowProps(activeBoss.enemyId, activeBoss.name, false, curRound, true)}
+          >
+            {renderIcon(activeBoss.enemyId, activeBoss.name, true, 'ov-enemy-icon', true)}
+            <span class="ov-enemy-name" style={{ color: '#fde68a', fontWeight: 700 }}>
+              首领 · {activeBoss.name}
+            </span>
+            <span class="ov-enemy-cnt mono" style={{ color: '#fbbf24' }}>BOSS</span>
+          </div>
+        )}
+        {bossEnemies.length > 0 ? (
+          <div class="ov-enemy-list" style={{ marginTop: '4px' }}>
+            {bossEnemies.map((en) => (
+              <div
+                key={en.id}
+                class={`ov-enemy-row ${!hovered?.isBoss && hovered?.enemyId === en.id ? 'is-hover' : ''}`}
+                {...rowProps(en.id, en.name, false, curRound, false)}
+              >
+                {renderIcon(en.id, en.name, false, 'ov-enemy-icon', true)}
+                <span class="ov-enemy-name">{en.name}</span>
+                <span class="ov-enemy-cnt mono">×{en.count}</span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div class="ov-muted" style={{ marginTop: '4px', fontSize: '11.5px' }}>
+            {wave?.total ? `伴随波次：${wave.total} 只` : '点击上方首领头像可展开全景路线图'}
+          </div>
+        )}
       </div>
     );
   }
-
-  const rowProps = (enemyId: string, name: string, isBounty: boolean, targetRound = state.round) => ({
-    'data-enemy-id': enemyId,
-    'data-enemy-name': name,
-    'data-enemy-bounty': isBounty ? '1' : '0',
-    'data-enemy-round': String(targetRound),
-    onMouseEnter: () => onHoverEnemy({ enemyId, name, isBounty, round: targetRound }),
-    onMouseLeave: () => onHoverEnemy(null),
-  });
 
   // 悬赏/装备/机变 3/6 选 1 决策期（底部居中，参考 arknights-wave-hud bounty_bottom 布局）：
   // 不显示最终 Boss、不触发悬浮路线；两波悬赏时左右双列 + 虚线分隔，单波时紧凑居中横排卡片。

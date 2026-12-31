@@ -3156,6 +3156,42 @@ body,
 .ov-bp-buff-mul.is-near { color: #fde68a; }
 .ov-bp-buff-mul.is-safe { color: #6ee7b7; }
 
+/* 关闭悬浮窗背景毛玻璃（低 GPU 占用模式） */
+.ov-no-blur,
+.ov-no-blur * {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* 同回合换位对比 Δ 徽章 */
+.ov-sim-delta,
+.ov-bp-delta {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4.5px;
+  border-radius: 3.5px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.45;
+  white-space: nowrap;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+}
+
+.ov-sim-delta.is-good,
+.ov-bp-delta.is-good {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.18);
+  border-color: rgba(52, 211, 153, 0.36);
+}
+
+.ov-sim-delta.is-bad,
+.ov-bp-delta.is-bad {
+  color: #fda4af;
+  background: rgba(244, 63, 94, 0.2);
+  border-color: rgba(251, 113, 133, 0.42);
+}
+
 /* 独立于挂件底色，绝对定位避免改变推演卡的拖拽尺寸。 */
 .ov-module-reminder {
   position: absolute;

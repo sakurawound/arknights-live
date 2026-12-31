@@ -2,13 +2,6 @@ import { useEffect } from 'preact/hooks';
 import type { UpdateState } from '../../../src/main/updater';
 import { SimpleMarkdown } from '@shared/SimpleMarkdown';
 
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 1 : 2)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${Math.round(bytes)} B`;
-}
-
 function formatDate(raw?: string): string {
   if (!raw) return '';
   const d = new Date(raw);
@@ -32,20 +25,11 @@ export interface UpdateNotesModalProps {
   open: boolean;
   state: UpdateState | null;
   onClose: () => void;
-  onDownload: () => void;
-  onApply: () => void;
   onOpenUrl: (url: string) => void;
 }
 
-/** 进阶更新公告弹窗：完整渲染当前/新版 Markdown 更新说明，并提供直接更新动作。 */
-export function UpdateNotesModal({
-  open,
-  state,
-  onClose,
-  onDownload,
-  onApply,
-  onOpenUrl,
-}: UpdateNotesModalProps) {
+/** 进阶更新公告弹窗：完整渲染 GitHub Release 更新说明，引导手动前往 GitHub 下载更新。 */
+export function UpdateNotesModal({ open, state, onClose, onOpenUrl }: UpdateNotesModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -61,17 +45,7 @@ export function UpdateNotesModal({
 
   const ver = state.latestVersion ? `v${state.latestVersion}` : `v${state.currentVersion}`;
   const dateText = formatDate(state.publishedAt);
-  const sizeHint = state.status === 'available' && state.bytesTotal > 0 ? formatBytes(state.bytesTotal) : '';
-  const statusTag =
-    state.status === 'available'
-      ? '有新版本'
-      : state.status === 'ready'
-        ? '更新已就绪'
-        : state.status === 'full-required'
-          ? '需完整便携包'
-          : state.status === 'up-to-date'
-            ? '当前最新'
-            : '';
+  const statusTag = state.status === 'available' ? '有新版本' : state.status === 'up-to-date' ? '当前最新' : '';
 
   return (
     <div class="st-modal-mask" role="dialog" aria-modal="true" aria-label={`${ver} 更新公告`} onClick={onClose}>
@@ -82,7 +56,6 @@ export function UpdateNotesModal({
             <div class="st-modal-meta">
               {statusTag && <span class={`st-modal-badge is-${state.status}`}>{statusTag}</span>}
               {dateText && <span>发布于 {dateText}</span>}
-              {sizeHint && <span>增量 {sizeHint}</span>}
             </div>
           </div>
           <button type="button" class="st-modal-close" aria-label="关闭" onClick={onClose}>
@@ -95,43 +68,10 @@ export function UpdateNotesModal({
         </div>
 
         <div class="st-modal-foot">
-          {state.status === 'available' && (
-            <button
-              type="button"
-              class="st-update-btn primary"
-              onClick={() => {
-                onClose();
-                onDownload();
-              }}
-            >
-              立即更新
+          {state.releaseUrl && (
+            <button type="button" class="st-update-btn primary" onClick={() => onOpenUrl(state.releaseUrl)}>
+              前往 GitHub 手动更新 ↗
             </button>
-          )}
-          {state.status === 'ready' && (
-            <button
-              type="button"
-              class="st-update-btn primary"
-              onClick={() => {
-                onClose();
-                onApply();
-              }}
-            >
-              重启并更新
-            </button>
-          )}
-          {state.status === 'full-required' && (
-            <>
-              {state.portableZip?.url && (
-                <button type="button" class="st-update-btn primary" onClick={() => onOpenUrl(state.portableZip!.url)}>
-                  国内高速下载 ↗
-                </button>
-              )}
-              {state.portableZip?.fallbackUrl && (
-                <button type="button" class="st-update-btn" onClick={() => onOpenUrl(state.portableZip!.fallbackUrl!)}>
-                  GitHub ↗
-                </button>
-              )}
-            </>
           )}
           <button type="button" class="st-update-btn" onClick={onClose}>
             关闭

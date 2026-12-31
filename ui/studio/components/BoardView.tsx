@@ -1,4 +1,6 @@
-import { useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useState } from 'preact/hooks';
+import { BossRouteMap } from '@shared/BossRouteMap';
+import type { OperatorRangeMap } from '@shared/types';
 import type { ViewState } from '@shared/types';
 import type { BoardView as BoardUnit, PlayerBoardView } from '../../../src/engine/engine';
 import {
@@ -12,6 +14,7 @@ export interface HoveredEnemyTarget {
   enemyId: string;
   name: string;
   isBounty?: boolean;
+  isBoss?: boolean;
   round?: number;
 }
 
@@ -19,6 +22,7 @@ interface Props {
   assetsBase: string;
   state: ViewState | null;
   terrainBundle: TerrainBundle | null;
+  bossTerrainBundle?: TerrainBundle | null;
   routeData: unknown;
   hoveredEnemy: HoveredEnemyTarget | null;
   selectedSeat: number | null;
@@ -99,6 +103,7 @@ export function BoardView(props: Props) {
     assetsBase,
     state,
     terrainBundle,
+    bossTerrainBundle,
     routeData,
     hoveredEnemy,
     selectedSeat,
@@ -108,6 +113,17 @@ export function BoardView(props: Props) {
   } = props;
 
   const [fullBoss, setFullBoss] = useState(false);
+  const [showBossRouteMap, setShowBossRouteMap] = useState(false);
+  const [operatorRanges, setOperatorRanges] = useState<OperatorRangeMap | null>(null);
+
+  useEffect(() => {
+    if (!showBossRouteMap || operatorRanges) return;
+    let alive = true;
+    void window.api?.operatorRanges?.().then((m) => {
+      if (alive && m) setOperatorRanges(m);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [showBossRouteMap, operatorRanges]);
 
   const isBossStage = Boolean(state && (state.round >= 14 || state.boss?.round === state.round));
   const useFullBoss = isBossStage && fullBoss;
@@ -257,7 +273,7 @@ export function BoardView(props: Props) {
     return (
       <svg class="st-route-svg" viewBox={`0 0 1000 ${svgHeight.toFixed(1)}`} preserveAspectRatio="none">
         {routes.map((rt, idx) => {
-          const color = rt.isBounty ? '#fbbf24' : rt.motion === 'fly' ? '#38bdf8' : '#fb7185';
+          const color = rt.isBoss || rt.isBounty ? '#fbbf24' : rt.motion === 'fly' ? '#38bdf8' : '#fb7185';
           return (
             <g key={idx}>
               {rt.segments.map((seg, sIdx) => {
@@ -344,7 +360,14 @@ export function BoardView(props: Props) {
           )}
         </div>
         <div class="st-row-wrap" style={{ gap: '5px' }}>
-          {!teamOverview && isBossStage && (
+          <button
+            class={`st-btn sm ${showBossRouteMap ? 'active' : ''}`}
+            onClick={() => setShowBossRouteMap((v) => !v)}
+            title="切换 R14/R15 全 16 位首领交互式 Boss 路线图"
+          >
+            {showBossRouteMap ? '返回棋盘' : 'Boss 路线'}
+          </button>
+          {!showBossRouteMap && !teamOverview && isBossStage && (
             <button
               class={`st-btn sm ${useFullBoss ? 'active' : ''}`}
               onClick={() => setFullBoss((v) => !v)}
@@ -353,7 +376,7 @@ export function BoardView(props: Props) {
               {useFullBoss ? '本方' : '全图'}
             </button>
           )}
-          {(players.length > 1 || teamOverview) && <button
+          {!showBossRouteMap && (players.length > 1 || teamOverview) && <button
             class={`st-btn sm ${teamOverview ? 'active' : ''}`}
             onClick={onToggleTeamOverview}
             disabled={players.length === 0}
@@ -364,7 +387,19 @@ export function BoardView(props: Props) {
       </div>
 
       <div class="st-board-canvas">
-        {teamOverview ? (
+        {showBossRouteMap ? (
+          <div style={{ padding: '4px 2px', width: '100%' }}>
+            <BossRouteMap
+              routeData={routeData}
+              terrainBundle={bossTerrainBundle ?? (terrainBundle?.stage === 'boss' ? terrainBundle : null)}
+              assetsBase={assetsBase}
+              state={state}
+              operatorRanges={operatorRanges}
+              highlightRoutes={routes}
+              allowCatalogSwitch
+            />
+          </div>
+        ) : teamOverview ? (
           <div class="st-team-grid">
             {players.map((p) => {
               const isSelf = p.seat === state?.mySeat;

@@ -8,6 +8,54 @@ import type { SimService } from './sim-service';
 const TURBO = 25;
 const SETTLE_MS = 1200;
 
+const SHARED_OBJ_IDS = new WeakMap<object, number>();
+let nextSharedObjId = 1;
+
+function sharedObjToken(val: unknown): number {
+  if (!val || typeof val !== 'object') return 0;
+  let id = SHARED_OBJ_IDS.get(val);
+  if (!id) {
+    id = nextSharedObjId++;
+    SHARED_OBJ_IDS.set(val, id);
+  }
+  return id;
+}
+
+function assistancesToken(list: ViewState['assistances'], active: ViewState['assistance']): string {
+  if (!Array.isArray(list) || !list.length) return '';
+  let out = '';
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a === active || a.status === 'live') {
+      out += `${i}:L:${a.round}:${a.status}:${a.caught}:${a.leaked}:${a.timeout}:${a.pending}:${a.hasSettlement ? 1 : 0};`;
+    } else {
+      out += `${i}:${sharedObjToken(a)}:${a.status}:${a.caught}:${a.leaked}:${a.timeout}:${a.pending}:${a.hasSettlement ? 1 : 0};`;
+    }
+  }
+  return out;
+}
+
+function computeFrameSig(state: ViewState): string {
+  const { wavePlan, banPool, covenantAttribution, predictedLayers, assistances, assistance, ...rest } = state;
+  const activeSig = assistance
+    ? `${assistance.round}:${assistance.status}:${assistance.caught}:${assistance.leaked}:${assistance.timeout}:${assistance.pending}:${assistance.hasSettlement ? 1 : 0}:${assistance.endedAt ?? ''}`
+    : '';
+  return [
+    sharedObjToken(wavePlan),
+    sharedObjToken(banPool),
+    sharedObjToken(covenantAttribution),
+    sharedObjToken(predictedLayers),
+    assistancesToken(assistances, assistance),
+    activeSig,
+    JSON.stringify({ ...rest, syncedAt: 0 }),
+  ].join('|');
+}
+
+function stripStepForUi(step: Step): Step {
+  const { state: _state, ...rest } = step;
+  return rest as Step;
+}
+
 /** 实时与回放各持有一个实例。挂起步骤等下一步或超时后再用最新状态修正。 */
 export class FrameStream {
   private held: { steps: Step[]; at: number } | null = null;
@@ -16,28 +64,32 @@ export class FrameStream {
   private recent: Array<{ t: number; dir: string; msg: number; len: number }> = [];
   private lastStateSent = '';
   private needReset = true;
+  private rev = 0;
 
   constructor(readonly engine: LiveEngine, readonly sim: SimService) {}
+
+  get revision(): number { return this.rev; }
 
   flushHeld(): void {
     if (!this.held) return;
     const list = this.held.steps;
-    const last = list[list.length - 1];
-    // 这段时间里到达的补正（327 重排、效果给的干员、金额回填）都归到最后一步
-    if (last) last.state = this.engine.snapshot();
     this.pendingSteps.push(...list);
     this.held = null;
+    this.rev++;
   }
 
   pushFrame(f: Frame, fromSeek = false): boolean {
     // 1/2 是心跳（每秒好几条 12 字节），仍喂给状态机，但不占「最近收包」的位置
-    if (f.msg !== 1 && f.msg !== 2) {
+    const isHeartbeat = f.msg === 1 || f.msg === 2;
+    if (!isHeartbeat) {
       this.recent.push({ t: f.t, dir: f.dir, msg: f.msg, len: f.data.length });
       if (this.recent.length > 12) this.recent.shift();
+      this.rev++;
     }
     const prevPhase = this.engine.current.phase;
     const prevRound = this.engine.current.round;
     const steps = this.engine.push(f);
+    if (isHeartbeat && steps.length) this.rev++;
     if (!fromSeek) {
       const cur = this.engine.current;
       if (cur.round >= 1 && cur.battle) {
@@ -49,25 +101,32 @@ export class FrameStream {
     }
     if (steps.length) {
       this.flushHeld();                 // 新的一步来了 → 上一步的状态已经稳定，先落地
-      this.held = { steps, at: Date.now() };
-      this.history.push(...steps);      // this.history 里放同一批对象，flush 时刷新的 state 也会同步过去
+      const slim = steps.map(stripStepForUi);
+      this.held = { steps: slim, at: Date.now() };
+      this.history.push(...slim);
     }
     return steps.length > 0;
   }
 
-  settle(): void {
-    if (this.held && Date.now() - this.held.at >= SETTLE_MS) this.flushHeld();
+  settle(): boolean {
+    if (this.held && Date.now() - this.held.at >= SETTLE_MS) {
+      this.flushHeld();
+      return true;
+    }
+    return false;
   }
 
   addStep(step: Step): void {
     this.flushHeld();
-    this.history.push(step);
-    this.pendingSteps.push(step);
+    const slim = stripStepForUi(step);
+    this.history.push(slim);
+    this.pendingSteps.push(slim);
+    this.rev++;
   }
 
   takeFrame(state: ViewState, force = false, full = false) {
     const reset = full || this.needReset;
-    const sig = JSON.stringify({ ...state, syncedAt: 0 });
+    const sig = computeFrameSig(state);
     if (!force && !reset && !this.pendingSteps.length && sig === this.lastStateSent) return null;
     // 全量日志已包含末步，不能在下次增量中重复发送。
     if (reset) this.flushHeld();
@@ -145,8 +204,8 @@ export class ReplayController {
 
   private reset(preserveView: boolean): void {
     const engine = this.record
-      ? new LiveEngine(resolveChessData(this.chess, this.record), this.recordSeat, true)
-      : new LiveEngine(this.chess, 4, false);
+      ? new LiveEngine(resolveChessData(this.chess, this.record), this.recordSeat, true, { stepSnapshotMode: 'meta' })
+      : new LiveEngine(this.chess, 4, false, { stepSnapshotMode: 'meta' });
     this.stream = new FrameStream(engine, this.sim);
     this.cursor = 0;
     this.baseRecord = this.t0;
@@ -277,9 +336,17 @@ export class ReplayController {
 
   seek(ms: number): void {
     if (!this.record || !Number.isFinite(ms)) return;
-    this.reset(true);
-    this.baseRecord = this.t0 + Math.max(0, Math.min(ms, this.record.duration));
+    const target = this.t0 + Math.max(0, Math.min(ms, this.record.duration));
+    const frames = this.record.frames;
+    const canAdvanceForward = this.cursor === 0 || (this.cursor <= frames.length && frames[this.cursor - 1].t <= target);
+    if (!canAdvanceForward) {
+      this.reset(true);
+    } else {
+      this.skipping = false;
+    }
+    this.baseRecord = target;
     this.advanceTo(this.baseRecord, true);
+    this.stream.flushHeld();
     this.baseWall = Date.now();
     this.publish(true, true);
   }

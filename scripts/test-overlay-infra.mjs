@@ -1096,7 +1096,7 @@ test('enemy-expand: R1 自动弹完整敌情，未手动收起时 R2 仅展示�
   );
   assert.match(
     overlayAppTsx,
-    /<EnemyWidget[\s\S]*?toggleSignal=\{waveToggleSeq\}/,
+    /<(?:Memo)?EnemyWidget[\s\S]*?toggleSignal=\{waveToggleSeq\}/,
     'EnemyWidget 应直连单调递增的 waveToggleSeq 信号',
   );
   assert.match(
@@ -1590,45 +1590,22 @@ test('operator-avatars-coverage: 全量自选干员（含莫菲丝/罗兰/初旬
   assert.deepEqual(missing, [], `缺少干员头像：${missing.join(', ')}`);
 });
 
-test('updater-ui: 修复进度、同版重启、跨版本确认和出错重试', () => {
-  const { repairView, isUpdateBarVisible, getUpdateDismissKey } = updaterUiMod;
-  const st = { repair: true, currentVersion: '0.3.1', latestVersion: '0.3.1', filesDone: 2, filesTotal: 3 };
-  const scan = { ...st, status: 'checking' };
-  assert.equal(isUpdateBarVisible({ updateState: scan }), true);
-  assert.equal(repairView(scan).action, 'cancel');
-  assert.match(repairView(scan).hint, /2 \/ 3/);
-  assert.equal(repairView({ ...st, status: 'error' }).action, 'repair');
-  assert.equal(repairView({ ...st, status: 'up-to-date' }).label, '重新检查');
-  const ready = { ...st, status: 'ready' };
-  assert.equal(repairView(ready).label, '重启并修复');
-  assert.equal(repairView({ ...ready, deferredReason: '等待对局结束' }).hint, '等待对局结束');
-  assert.notEqual(getUpdateDismissKey(ready), getUpdateDismissKey({ ...ready, repair: false }));
-  assert.equal(repairView({ ...ready, repair: false }).disabled, true);
-  assert.equal(repairView({ ...st, status: 'available', latestVersion: '0.3.2' }).label, '更新并修复');
-});
-
-test('updater-ui: 主动下载失败错误条保活、对局延后自动清理与阶段维度稍后关闭', () => {
+test('updater-ui: 静默检查失败不打扰、手动检查失败错误条保活与按版本稍后关闭', () => {
   const {
     INITIAL_UPDATER_UI_STATE,
     reduceUpdaterStatePush,
-    reduceUpdaterDownloadResult,
-    reduceUpdaterApplyResult,
+    reduceUpdaterCheckResult,
     isUpdateBarVisible,
     getUpdateDismissKey,
   } = updaterUiMod;
 
   const mk = (patch) => ({
     status: 'idle',
-    currentVersion: '0.3.0',
-    latestVersion: '0.3.1',
-    electronVersion: '45.3.2',
+    currentVersion: '0.4.0',
+    latestVersion: '0.4.1',
     releaseNotes: ['修复若干问题'],
-    filesTotal: 2,
-    filesDone: 0,
-    bytesTotal: 1024,
-    bytesDone: 0,
-    percent: 0,
-    removedCount: 0,
+    releaseNotesMarkdown: '## v0.4.1\n- 修复若干问题',
+    releaseUrl: 'https://github.com/c-x-b/arknights-live/releases/tag/v0.4.1',
     ...patch,
   });
 
@@ -1639,44 +1616,110 @@ test('updater-ui: 主动下载失败错误条保活、对局延后自动清理�
   assert.equal(ui.showErrorBar, false);
   assert.equal(isUpdateBarVisible(ui), false, '静默检查失败不得弹出顶栏错误条');
 
-  // 2) 用户点击「立即更新 / 重试」后，经历 checking -> downloading -> error，错误条必须全程保活可见
-  ui = { ...reduceUpdaterStatePush(ui, mk({ status: 'available' })), showErrorBar: true, dismissedKey: '', applyError: '' };
+  // 2) 用户手动触发检查更新且失败，顶栏显式提示错误条；重试过程中 checking 过渡态保持 showErrorBar
+  const errState = mk({ status: 'error', error: 'GitHub API 请求受限' });
+  ui = reduceUpdaterCheckResult(ui, errState);
+  assert.equal(ui.showErrorBar, true);
+  assert.equal(isUpdateBarVisible(ui), true, '手动检查失败后顶栏必须展示错误条');
   ui = reduceUpdaterStatePush(ui, mk({ status: 'checking' }));
-  ui = reduceUpdaterStatePush(ui, mk({ status: 'downloading', percent: 35 }));
-  assert.equal(ui.showErrorBar, true, 'downloading 过渡态不得清空用户主动触发的 showErrorBar');
-  const errState = mk({ status: 'error', error: 'SHA-256 校验失败' });
-  ui = reduceUpdaterStatePush(ui, errState);
-  ui = reduceUpdaterDownloadResult(ui, errState);
-  assert.equal(ui.showErrorBar, true);
-  assert.equal(isUpdateBarVisible(ui), true, '主动下载失败后顶栏必须展示错误与重试按钮');
+  assert.equal(ui.showErrorBar, true, 'checking 过渡态不得提前清空错误条展示意图');
 
-  // 3) 重试成功后回到 ready，收起错误条；若此前稍后关闭了 available:0.3.1，ready:0.3.1 仍须正常展示
-  ui = { ...ui, dismissedKey: getUpdateDismissKey(mk({ status: 'available' })), showErrorBar: true };
-  const readyState = mk({ status: 'ready', percent: 100 });
-  ui = reduceUpdaterStatePush(ui, readyState);
-  ui = reduceUpdaterDownloadResult(ui, readyState);
+  // 3) 检测到新版本后收起错误条并展示提醒；点击稍后关闭后隐藏当前版本，更高版本到来时重新提醒
+  const avail41 = mk({ status: 'available', latestVersion: '0.4.1' });
+  ui = reduceUpdaterCheckResult(ui, avail41);
   assert.equal(ui.showErrorBar, false);
-  assert.equal(isUpdateBarVisible(ui), true, 'available 阶段点稍后不得隐藏 ready 阶段');
-
-  // 4) 对局监听中点重启被延后：原因托管于 deferredReason，不写死 applyError；停止监听清空后前端立即恢复干净文案
-  const deferredState = mk({ status: 'ready', percent: 100, deferredReason: '当前正在监听对局，请等待本局结束并停止监听后再重启更新' });
-  ui = reduceUpdaterStatePush(ui, deferredState);
-  ui = reduceUpdaterApplyResult(ui, { ok: false, deferred: true, reason: deferredState.deferredReason }, deferredState);
-  assert.equal(ui.applyError, '', '对局延后不应重复写入 applyError 覆盖 deferredReason');
-  assert.equal(ui.showErrorBar, false);
-  ui = reduceUpdaterStatePush(ui, mk({ status: 'ready', percent: 100, deferredReason: undefined }));
-  assert.equal(ui.applyError, '');
-  assert.equal(ui.updateState.deferredReason, undefined, 'finishLive 清理 deferredReason 后前端不得残留旧提示');
-
-  // 5) 非延后 ready 失败（如开发态限制）写入 applyError；进入 error 态（如缺少更新器）开启顶栏错误条
-  ui = reduceUpdaterApplyResult(ui, { ok: false, reason: '开发模式不执行原地覆盖更新' }, readyState);
-  assert.equal(ui.applyError, '开发模式不执行原地覆盖更新');
-  assert.equal(ui.showErrorBar, false);
-  const missingExeErr = mk({ status: 'error', error: '缺少内置更新程序' });
-  ui = reduceUpdaterApplyResult(ui, { ok: false, reason: '缺少内置更新程序' }, missingExeErr);
-  assert.equal(ui.applyError, '');
-  assert.equal(ui.showErrorBar, true);
   assert.equal(isUpdateBarVisible(ui), true);
+  ui = { ...ui, dismissedKey: getUpdateDismissKey(avail41) };
+  assert.equal(isUpdateBarVisible(ui), false, '当前版本点稍后后应隐藏提醒条');
+  const avail42 = mk({ status: 'available', latestVersion: '0.4.2' });
+  ui = reduceUpdaterStatePush(ui, avail42);
+  assert.equal(isUpdateBarVisible(ui), true, '更高版本到来时应重新展示提醒条');
+
+  // 4) 已是最新时隐藏顶栏并清空 openError
+  ui = { ...ui, openError: '无法打开浏览器' };
+  ui = reduceUpdaterCheckResult(ui, mk({ status: 'up-to-date', latestVersion: '0.4.0' }));
+  assert.equal(ui.openError, '');
+  assert.equal(isUpdateBarVisible(ui), false);
+});
+
+test('boss-routes: 全 16 位首领目录、巡逻/驻守/单双人路线解析与 boss 弹窗放行', () => {
+  const routeData = JSON.parse(fs.readFileSync(path.join(root, 'data', 'routes.json'), 'utf8'));
+  const m01Boss = JSON.parse(fs.readFileSync(path.join(root, 'assets/maps/tunlab/maps/m01-boss.json'), 'utf8'));
+
+  const catalog = routesMod.listBossCatalog(routeData, 'V3_1_1', 'mode_multi_abyss');
+  assert.equal(catalog.length, 16, '应返回全部 16 位 Boss 目录');
+  assert.equal(routesMod.listBossCatalog(routeData, 'V3_1_1', 'mode_single_funny').length, 16, '娱乐模式也应回退到完整 16 位 Boss 目录');
+  assert.equal(catalog.filter((b) => b.round === 14).length, 10, 'R14 常规首领应为 10 位');
+  assert.equal(catalog.filter((b) => b.round === 15).length, 6, 'R15 隐秘首领应为 6 位');
+
+  let totalTeleports = 0;
+  for (const b of catalog) {
+    for (const solo of [false, true]) {
+      const ov = routesMod.solveBossOverviewRoutes(
+        routeData,
+        { round: b.round, bossId: b.id, gameVersion: 'V3_1_1', solo },
+        m01Boss.cells,
+      );
+      assert.ok(ov, `${b.id} (solo=${solo}) 应能成功解析全景路线`);
+      assert.equal(ov.isSolo, solo);
+      assert.ok(ov.bossRoutes.length >= 1);
+      for (const r of [...ov.bossRoutes, ...ov.walkRoutes, ...ov.flyRoutes]) {
+        if (r.spot) assert.ok(r.spot.row >= 1 && r.spot.row <= 5 && r.spot.col >= 2 && r.spot.col <= 18);
+        for (const seg of r.segments) {
+          for (const p of seg) assert.ok(p.row >= 1 && p.row <= 5 && p.col >= 2 && p.col <= 18);
+        }
+        if (r.teleports?.length) totalTeleports += r.teleports.length;
+      }
+    }
+  }
+  assert.ok(totalTeleports > 0, 'Boss 关卡应正确提取跨半场 D->A 传送对');
+
+  const bossHoverState = {
+    round: 14,
+    modeId: 'mode_multi_abyss',
+    gameVersion: 'V3_1_1',
+    mapId: 'act3autochess_m01',
+    plannedBosses: {
+      normal: { id: 'boss_2', name: '“铳”', enemyId: 'enemy_10218_gachss_boss_2' },
+      hidden: { id: 'boss_16', name: '“鳍”', enemyId: 'enemy_10221_gachss_boss_5_2' },
+    },
+  };
+  assert.equal(
+    routesMod.solveRoutesForEnemy(routeData, bossHoverState, { enemyId: 'enemy_10218_gachss_boss_2', name: '“铳”', isBoss: true }, m01Boss.cells).length,
+    2,
+  );
+  assert.equal(
+    routesMod.solveRoutesForEnemy(routeData, { ...bossHoverState, round: 15 }, { enemyId: 'enemy_10221_gachss_boss_5_2', name: '“鳍”', isBoss: true }, m01Boss.cells).length,
+    2,
+  );
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ak-ov-boss-test-'));
+  const created = [];
+  const ctrl = new OverlayController({
+    createWindow: () => {
+      const w = createMockWindow(created.length === 0 ? 6001 : 6002);
+      created.push(w);
+      return w;
+    },
+    displays: {
+      screenToDipRect: (_w, r) => ({ ...r }),
+      getDisplayMatching: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
+      getPrimaryDisplay: () => ({ bounds: { x: 0, y: 0, width: 1920, height: 1080 }, workArea: { x: 0, y: 0, width: 1920, height: 1040 } }),
+    },
+    watch: () => () => {},
+    overlayHtml: 'overlay.html',
+    overlayPreload: 'overlay-preload.js',
+    railHtml: 'rail.html',
+    railPreload: 'rail-preload.js',
+    preferencesFile: path.join(tmpDir, 'overlay-prefs.json'),
+  });
+  ctrl.start('23456');
+  ctrl.overlayRendererReady();
+  ctrl.openModal('boss');
+  assert.deepEqual(created[0].sent.filter((m) => m.ch === 'overlay:modal').at(-1)?.payload, { tab: 'boss' });
+  ctrl.openModal(null);
+  ctrl.stop();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
 console.log(`\n全部通过：${passed} / ${passed}`);

@@ -1,5 +1,6 @@
 import type { ComponentChildren } from 'preact';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { memo } from 'preact/compat';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   anchorToPositionStyle,
   computeAutoScale,
@@ -18,10 +19,12 @@ import { resolveBackquoteTarget } from '@shared/enemy-expand';
 import { matchesShortcutEvent } from '@engine/collapse-shortcut';
 import { mountPluginThemeSync } from '@shared/theme-runtime';
 import { isShiftedBoardState, resolveActiveBoardQuad } from '@shared/board-projection';
+import type { BossTerrainBundle } from '@shared/BossRouteMap';
 import { solveRoutesForEnemy, type TerrainCellLike } from '@shared/routes-solver';
 import type {
   BoardQuad,
   LiveStatus,
+  OperatorRangeMap,
   OverlayBridgeApi,
   OverlayFramePayload,
   OverlayPhase,
@@ -41,6 +44,12 @@ import { BossDamageBarWidget } from './widgets/BossDamageBarWidget';
 import { BanPoolWidget } from './widgets/BanPoolWidget';
 import { QuickModalLayer, type QuickModalTab } from './widgets/QuickModalLayer';
 import { FullscreenTopBar } from './widgets/FullscreenTopBar';
+
+const MemoBoardProjectionLayer = memo(BoardProjectionLayer);
+const MemoEnemyWidget = memo(EnemyWidget);
+const MemoSimPredictWidget = memo(SimPredictWidget);
+const MemoBossPredictWidget = memo(BossPredictWidget);
+const MemoBossDamageBarWidget = memo(BossDamageBarWidget);
 
 declare global {
   interface Window {
@@ -89,7 +98,10 @@ export function OverlayApp() {
   const [prefs, setPrefs] = useState<OverlayPreferences>(DEFAULT_OVERLAY_PREFERENCES);
   const [status, setStatus] = useState<OverlayRuntimeStatus>(DEFAULT_STATUS);
   const [routeData, setRouteData] = useState<unknown>(null);
+  const [operatorRanges, setOperatorRanges] = useState<OperatorRangeMap | null>(null);
   const [terrainCells, setTerrainCells] = useState<TerrainCellLike[] | null>(null);
+  const [bossTerrainBundle, setBossTerrainBundle] = useState<BossTerrainBundle | null>(null);
+  const [bossModalFocus, setBossModalFocus] = useState<{ round: 14 | 15; bossId?: string | null } | null>(null);
   const [hoveredAura, setHoveredAura] = useState(false);
   const [hoveredEnemy, setHoveredEnemy] = useState<HoveredEnemyTarget | null>(null);
   const [hoveredDmgSegId, setHoveredDmgSegId] = useState<string | null>(null);
@@ -292,7 +304,8 @@ export function OverlayApp() {
       hoveredDmgCardRef.current = Boolean(hit?.closest('.ov-boss-dmg-card'));
 
       if (!updateHoverTargets || statusCalibratingRef.current) return;
-      setHoveredAura(Boolean(hit?.closest('[data-skillful-hover]')));
+      const nextAura = Boolean(hit?.closest('[data-skillful-hover]'));
+      setHoveredAura((prev) => (prev === nextAura ? prev : nextAura));
       const segEl = hit?.closest('[data-dmg-seg]') as HTMLElement | null;
       const nextSegId = segEl?.dataset.dmgSeg || null;
       setHoveredDmgSegId((prev) => (prev === nextSegId ? prev : nextSegId));
@@ -305,12 +318,13 @@ export function OverlayApp() {
       const enemyId = el.dataset.enemyId || '';
       const name = el.dataset.enemyName || enemyId;
       const isBounty = el.dataset.enemyBounty === '1';
+      const isBoss = el.dataset.enemyBoss === '1';
       const rNum = Number(el.dataset.enemyRound || 0);
       const round = Number.isFinite(rNum) && rNum > 0 ? rNum : undefined;
       setHoveredEnemy((prev) =>
-        prev && prev.enemyId === enemyId && Boolean(prev.isBounty) === isBounty && prev.round === round
+        prev && prev.enemyId === enemyId && Boolean(prev.isBounty) === isBounty && Boolean(prev.isBoss) === isBoss && prev.round === round
           ? prev
-          : { enemyId, name, isBounty, round },
+          : { enemyId, name, isBounty, isBoss, round },
       );
     };
 
@@ -373,12 +387,37 @@ export function OverlayApp() {
       }),
     ];
 
+    let pointRafId: number | null = null;
+    let pendingPoint: { x: number; y: number; updateHoverTargets: boolean } | null = null;
+    const cancelPointRaf = () => {
+      pendingPoint = null;
+      if (pointRafId != null && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(pointRafId);
+      }
+      pointRafId = null;
+    };
+    const schedulePoint = (x: number, y: number, updateHoverTargets: boolean) => {
+      if (typeof window.requestAnimationFrame !== 'function') {
+        handlePoint(x, y, updateHoverTargets);
+        return;
+      }
+      pendingPoint = { x, y, updateHoverTargets };
+      if (pointRafId != null) return;
+      pointRafId = window.requestAnimationFrame(() => {
+        pointRafId = null;
+        const p = pendingPoint;
+        pendingPoint = null;
+        if (p) handlePoint(p.x, p.y, p.updateHoverTargets);
+      });
+    };
+
     const onDomMove = (ev: MouseEvent) => {
-      handlePoint(ev.clientX, ev.clientY, isPreviewRef.current);
+      schedulePoint(ev.clientX, ev.clientY, isPreviewRef.current);
     };
     const onDomLeave = () => {
+      cancelPointRaf();
       tacticalHover.current = null;
-      setHoveredAura(false);
+      setHoveredAura((prev) => (prev ? false : prev));
       syncDirectHover(false);
       syncTopHover(false);
       hoveredDmgCardRef.current = false;
@@ -386,6 +425,7 @@ export function OverlayApp() {
     window.addEventListener('mousemove', onDomMove);
     window.addEventListener('mouseleave', onDomLeave);
     unsubs.push(() => {
+      cancelPointRaf();
       window.removeEventListener('mousemove', onDomMove);
       window.removeEventListener('mouseleave', onDomLeave);
       clearTopTimers();
@@ -397,8 +437,9 @@ export function OverlayApp() {
       unsubs.push(
         api.onCursor((pos) => {
           if (!pos.inside) {
+            cancelPointRaf();
             tacticalHover.current = null;
-            setHoveredAura(false);
+            setHoveredAura((prev) => (prev ? false : prev));
             syncDirectHover(false);
             syncTopHover(false);
             hoveredDmgCardRef.current = false;
@@ -406,14 +447,14 @@ export function OverlayApp() {
             setHoveredDmgSegId((prev) => (prev ? null : prev));
             return;
           }
-          handlePoint(pos.x * window.innerWidth, pos.y * window.innerHeight, true);
+          schedulePoint(pos.x * window.innerWidth, pos.y * window.innerHeight, true);
         }),
       );
     }
     if (api.onModal) {
       unsubs.push(
         api.onModal(({ tab }) => {
-          setModalTab(tab === 'sim' || tab === 'team' || tab === 'attr' ? tab : null);
+          setModalTab(tab === 'sim' || tab === 'team' || tab === 'attr' || tab === 'boss' ? tab : null);
         }),
       );
     }
@@ -464,6 +505,9 @@ export function OverlayApp() {
     void api.routeData().then((d) => {
       if (alive) setRouteData(d);
     }).catch(() => {});
+    void api.operatorRanges?.().then((m) => {
+      if (alive && m) setOperatorRanges(m);
+    }).catch(() => {});
     void api.ready();
     return () => {
       alive = false;
@@ -489,11 +533,33 @@ export function OverlayApp() {
     };
   }, [api, state?.mapId, mapStage]);
 
+  // 预加载当前地图（或默认 m01）的 Boss 阶段地形底图，支持随时点开 Boss 路线图弹窗
+  const bossMapId = state?.mapId || 'act3autochess_m01';
+  useEffect(() => {
+    if (!api?.terrainMap) {
+      setBossTerrainBundle(null);
+      return;
+    }
+    let alive = true;
+    void api.terrainMap(bossMapId, 'boss').then((bundle) => {
+      if (!alive) return;
+      const b = bundle as BossTerrainBundle | null;
+      setBossTerrainBundle(b && b.image?.w > 0 && Array.isArray(b.cells) ? b : null);
+    }).catch(() => {
+      if (alive) setBossTerrainBundle(null);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [api, bossMapId]);
+
   const phase = useMemo(() => resolveOverlayPhase(state), [state]);
   phaseRef.current = phase;
   const layout = useMemo(() => computePhaseLayout(phase, prefs), [phase, prefs]);
   const autoScale = useMemo(() => computeAutoScale(viewport.w, viewport.h), [viewport.w, viewport.h]);
+  const boardShiftedRef = useRef(false);
   const boardShifted = useMemo(() => isShiftedBoardState(state), [state]);
+  boardShiftedRef.current = boardShifted;
   const activeBoardQuad = useMemo(
     () => resolveActiveBoardQuad(prefs, boardShifted),
     [prefs, boardShifted],
@@ -650,15 +716,50 @@ export function OverlayApp() {
     window.addEventListener('mouseup', onUp);
   };
 
-  const handleQuadChange = (nextQuad: BoardQuad) => {
-    if (boardShifted) {
+  const handleQuadChange = useCallback((nextQuad: BoardQuad) => {
+    if (boardShiftedRef.current) {
       setPrefs((prev) => ({ ...prev, readyBoardQuad: nextQuad }));
       void api?.setPreferences({ readyBoardQuad: nextQuad });
       return;
     }
     setPrefs((prev) => ({ ...prev, boardQuad: nextQuad }));
     void api?.setPreferences({ boardQuad: nextQuad });
-  };
+  }, [api]);
+
+  const handleRerunSim = useCallback(() => {
+    void api?.simRun({ force: true });
+  }, [api]);
+
+  const handleOpenSimModal = useCallback(() => {
+    setModalTab('sim');
+    void api?.openModal?.('sim');
+  }, [api]);
+
+  const handleOpenBossRoute = useCallback((ctx: { round: 14 | 15; bossId?: string | null }) => {
+    setBossModalFocus(ctx);
+    setModalTab('boss');
+    void api?.openModal?.('boss');
+  }, [api]);
+
+  const handleOpenR14Recap = useCallback(() => {
+    setR14RecapMode('manual');
+    syncDirectHoverRef.current(false);
+  }, []);
+
+  const handleDismissPostMatch = useCallback(() => {
+    setPostMatchRecap((cur) => (cur ? { ...cur, dismissed: true } : null));
+    syncDirectHoverRef.current(false);
+  }, []);
+
+  const handleDismissR14Recap = useCallback(() => {
+    setR14RecapMode('dismissed');
+    syncDirectHoverRef.current(false);
+  }, []);
+
+  const handleDrawerPercentChange = useCallback((drawerPercent: number) => {
+    setPrefs((prev) => ({ ...prev, drawerPercent }));
+    void api?.setPreferences({ drawerPercent });
+  }, [api]);
 
   const assetsBase = api?.assetsBase || '../../../assets';
   const hasR14Damage = hasBossRoundDamage(state, 14);
@@ -729,19 +830,13 @@ export function OverlayApp() {
   const usePostMatchSnapshot = phase === 'idle' && Boolean(postMatchRecap);
   const bossDamageState = usePostMatchSnapshot ? postMatchRecap!.state : state;
   const dismissBossRecap = showPostMatchRecap
-    ? () => {
-        setPostMatchRecap((cur) => (cur ? { ...cur, dismissed: true } : null));
-        syncDirectHoverRef.current(false);
-      }
+    ? handleDismissPostMatch
     : showR14RecapInPrep
-      ? () => {
-          setR14RecapMode('dismissed');
-          syncDirectHoverRef.current(false);
-        }
+      ? handleDismissR14Recap
       : null;
 
   const showAura = showSkillfulAura(phase, status, layout, showR14RecapInPrep);
-  const aura = showAura ? checkSkillfulAura(state) : null;
+  const aura = useMemo(() => (showAura ? checkSkillfulAura(state) : null), [showAura, state]);
   const auraActive = Boolean(aura?.active);
   useEffect(() => setHoveredAura(false), [showAura, phase, state?.round, state?.viewingSeat, auraActive]);
   // 推演首遍回传时按钮和灵巧行可能在静止光标下移动；重新命中，及时恢复穿透。
@@ -860,7 +955,7 @@ export function OverlayApp() {
 
   return (
     <div
-      class={`ov-stage ${status.unlocked ? 'ov-unlocked' : ''}`}
+      class={`ov-stage ${status.unlocked ? 'ov-unlocked' : ''}${prefs.disableBackdropBlur ? ' ov-no-blur' : ''}`}
       style={{
         ...(prefs.panelOpacity == null ? {} : { '--ov-panel-alpha': String(prefs.panelOpacity) }),
         // 底色很淡时靠文字阴影保证可读（HUD 卡片自带，其余继承这里）
@@ -876,7 +971,7 @@ export function OverlayApp() {
     >
       {/* 4×9 战场透视投影层：悬停敌人/悬赏路径 + 准备态/查看队友偏移自适应 + 4角校准 */}
       {!status.widgetsHidden && (
-        <BoardProjectionLayer
+        <MemoBoardProjectionLayer
           quad={activeBoardQuad}
           shifted={boardShifted}
           routes={solvedRoutes}
@@ -903,15 +998,13 @@ export function OverlayApp() {
               layout.sim.anchor,
               layout.sim.scale,
               <>
-                <SimPredictWidget
+                <MemoSimPredictWidget
                   state={state}
                   sim={sim}
                   assetsBase={assetsBase}
                   unlocked={status.unlocked}
-                  onRerun={() => {
-                    void api?.simRun({ force: true });
-                  }}
-                  onOpenDetail={() => setActiveModal('sim')}
+                  onRerun={handleRerunSim}
+                  onOpenDetail={handleOpenSimModal}
                 />
                 {attachToSim && reminder}
               </>,
@@ -948,7 +1041,7 @@ export function OverlayApp() {
               'enemy',
               enemyAnchor,
               layout.enemy.scale,
-              <EnemyWidget
+              <MemoEnemyWidget
                 sim={sim}
                 spec={layout.enemy}
                 state={state}
@@ -959,6 +1052,7 @@ export function OverlayApp() {
                 toggleSignal={waveToggleSeq}
                 onHoverEnemy={setHoveredEnemy}
                 onExpandedChange={setEnemyExpand}
+                onOpenBossRoute={handleOpenBossRoute}
               />,
               layout.enemy.variant === 'decision',
             )}
@@ -974,16 +1068,14 @@ export function OverlayApp() {
               layout.boss_predict.anchor,
               layout.boss_predict.scale,
               <>
-                <BossPredictWidget
+                <MemoBossPredictWidget
                   state={state}
                   sim={sim}
                   assetsBase={assetsBase}
                   unlocked={status.unlocked}
                   hasR14Recap={phase === 'boss_prep' && state.round === 15 && hasR14Damage && !prefs.disabledWidgets?.boss_damage}
-                  onOpenR14Recap={() => {
-                    setR14RecapMode('manual');
-                    syncDirectHoverRef.current(false);
-                  }}
+                  onOpenR14Recap={handleOpenR14Recap}
+                  onOpenBossRoute={handleOpenBossRoute}
                 />
                 {phase === 'boss_prep' && auraHint}
               </>,
@@ -999,7 +1091,7 @@ export function OverlayApp() {
               'boss_damage',
               layout.boss_damage.anchor,
               layout.boss_damage.scale,
-              <BossDamageBarWidget
+              <MemoBossDamageBarWidget
                 state={bossDamageState!}
                 assetsBase={assetsBase}
                 unlocked={status.unlocked}
@@ -1031,11 +1123,14 @@ export function OverlayApp() {
             state={state}
             sim={sim}
             assetsBase={assetsBase}
+            routeData={routeData}
+            operatorRanges={operatorRanges}
+            bossTerrainBundle={bossTerrainBundle}
+            bossFocus={bossModalFocus}
+            highlightRoutes={solvedRoutes}
             onSelectTab={(t) => setActiveModal(t)}
             onClose={() => setActiveModal(null)}
-            onRerunSim={() => {
-              void api?.simRun({ force: true });
-            }}
+            onRerunSim={handleRerunSim}
           />
         </div>
       )}
@@ -1057,10 +1152,7 @@ export function OverlayApp() {
           sim={sim}
           status={status}
           drawerPercent={prefs.drawerPercent}
-          onDrawerPercentChange={(drawerPercent) => {
-            setPrefs((prev) => ({ ...prev, drawerPercent }));
-            void api?.setPreferences({ drawerPercent });
-          }}
+          onDrawerPercentChange={handleDrawerPercentChange}
           panelOpacity={prefs.panelOpacity}
           assetsBase={assetsBase}
           onPreviewPanelOpacity={(next) => {

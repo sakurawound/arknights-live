@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { SimViewState, ViewState } from '@shared/types';
+import { advanceDeltaTracker, bossSnapOf, computeBossLineupSig, formatBossDelta, type BossDeltaSnap, type DeltaTrackerState } from './sim-delta';
 
 interface Props {
   state: ViewState;
@@ -8,6 +9,7 @@ interface Props {
   unlocked?: boolean;
   hasR14Recap?: boolean;
   onOpenR14Recap?: () => void;
+  onOpenBossRoute?: (ctx: { round: 14 | 15; bossId?: string | null }) => void;
 }
 
 type LimitRow = NonNullable<SimViewState['limits']>[number];
@@ -445,7 +447,15 @@ function LimitTimelineChart({ chartId, row, timeline, metrics }: TimelineChartPr
   );
 }
 
-export function BossPredictWidget({ state, sim, assetsBase, unlocked = false, hasR14Recap = false, onOpenR14Recap }: Props) {
+export function BossPredictWidget({
+  state,
+  sim,
+  assetsBase,
+  unlocked = false,
+  hasR14Recap = false,
+  onOpenR14Recap,
+  onOpenBossRoute,
+}: Props) {
   const isBossRound = state.round === 14 || state.round === 15;
   const target = sim?.bossSelectedSeat ?? state.viewingSeat ?? state.mySeat ?? null;
   const viewing = target != null && target !== state.mySeat;
@@ -466,6 +476,7 @@ export function BossPredictWidget({ state, sim, assetsBase, unlocked = false, ha
   const [dismissedHoverKey, setDismissedHoverKey] = useState<string | null>(null);
   const [flipUpKeys, setFlipUpKeys] = useState<Record<string, boolean>>({});
   const [disabledBuffs, setDisabledBuffs] = useState<Set<string>>(() => new Set());
+  const bossDeltaRef = useRef<DeltaTrackerState<BossDeltaSnap, NonNullable<SimViewState['boss']>> | null>(null);
 
   // 非 Boss 回合切换为 'inactive'，确保跨局再次进入 R14 同座位时状态彻底重置且符合 Hooks 规则。
   const contextKey = isBossRound ? `${state.round}:${target ?? 'self'}` : 'inactive';
@@ -508,6 +519,16 @@ export function BossPredictWidget({ state, sim, assetsBase, unlocked = false, ha
   const bossName = state.boss?.name || 'Boss';
   const bossImgSrc = bossIconUrl(assetsBase, state.boss?.enemyId);
   const focusUnit = hoverUid != null && swapFooter ? activeUnits.find((u) => u.uid === hoverUid) ?? null : null;
+
+  let bossDelta = null;
+  if (boss && current?.status === 'ready' && !current.stale) {
+    const sig = computeBossLineupSig(state, state.round, target);
+    const snap = bossSnapOf(boss);
+    bossDeltaRef.current = advanceDeltaTracker(bossDeltaRef.current, contextKey, boss, sig, snap);
+    bossDelta = formatBossDelta(bossDeltaRef.current.previous, bossDeltaRef.current.current.snap);
+  } else if (bossDeltaRef.current && bossDeltaRef.current.contextKey !== contextKey) {
+    bossDeltaRef.current = null;
+  }
 
   const checkFlipUp = (rKey: string, el: HTMLElement | null) => {
     if (!el || typeof window === 'undefined') return;
@@ -598,6 +619,26 @@ export function BossPredictWidget({ state, sim, assetsBase, unlocked = false, ha
               </div>
             </span>
           )}
+          {onOpenBossRoute && (
+            <button
+              type="button"
+              data-direct-click="1"
+              class="ov-btn ov-btn-direct ov-boss-rbtn"
+              title="查看当前首领全景路线图与伴随敌兵路径（免解锁直点）"
+              onClick={() => {
+                const r: 14 | 15 = state.round === 15 ? 15 : 14;
+                const bId =
+                  state.boss?.round === r
+                    ? state.boss.id
+                    : r === 15
+                      ? state.plannedBosses?.hidden?.id ?? null
+                      : state.plannedBosses?.normal?.id ?? null;
+                onOpenBossRoute({ round: r, bossId: bId });
+              }}
+            >
+              路线图 ↗
+            </button>
+          )}
           {hasR14Recap && onOpenR14Recap && (
             <button
               type="button"
@@ -620,6 +661,11 @@ export function BossPredictWidget({ state, sim, assetsBase, unlocked = false, ha
               <strong class="mono ov-bp-total" title={`场均伤害 ${fmtExact(boss.meanDamage)}`}>
                 {fmtWan(boss.meanDamage)}
               </strong>
+              {bossDelta && (
+                <span class={`ov-bp-delta mono is-${bossDelta.tone}`} title={bossDelta.title}>
+                  {bossDelta.text}
+                </span>
+              )}
               <span class="mono ov-bp-range">
                 {fmtShort(boss.minDamage)}–{fmtShort(boss.maxDamage)}
               </span>

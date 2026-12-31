@@ -455,6 +455,7 @@ interface RoundBucket {
   endAbs: number;
   goldStart: number | null;
   hpStart: number | null;
+  lastPrepFrameIdx: number | null;
   lastPrepState: ViewState | null;
   firstBattleState: ViewState | null;
   lastState: ViewState;
@@ -470,13 +471,19 @@ interface RoundBucket {
   decisions: Array<{ kind: string; pick: string; detail: string; alternatives: string[] }>;
 }
 
-export function buildMatchReview(record: MatchRecord, rawChess: ChessData, assetsDir?: string): MatchReview {
+export function buildMatchReview(
+  record: MatchRecord,
+  rawChess: ChessData,
+  assetsDir?: string,
+  options?: { briefOnly?: boolean },
+): MatchReview {
+  const briefOnly = Boolean(options?.briefOnly);
   const chess = resolveChessData(rawChess, record);
   const frames = record.frames;
   const t0 = frames.length ? frames[0].t : 0;
   const detected = detectSeat(frames);
   const seat = detected ?? record.header.seat ?? 4;
-  const engine = new LiveEngine(chess, seat, detected !== null);
+  const engine = new LiveEngine(chess, seat, detected !== null, { stepSnapshotMode: 'review' });
   const ledger = new FinanceLedger(chess, seat);
 
   const buckets = new Map<number, RoundBucket>();
@@ -494,6 +501,7 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
         settledHp: null,
         shop: { actions: [], refreshes: 0, openingTerm: st.term, seen: [] },
         hpStart: st.hp,
+        lastPrepFrameIdx: null,
         lastPrepState: null,
         firstBattleState: null,
         lastState: cloneState(st),
@@ -528,7 +536,8 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
 
   let lastRound = 0;
   const shelf = new ShelfTracker();
-  for (const f of frames) {
+  for (let frameIdx = 0; frameIdx < frames.length; frameIdx++) {
+    const f = frames[frameIdx];
     const fromChoice = shelf.choosing;
     const previousShelf = engine.current.shop;
     const previousBoard = engine.current.board;
@@ -555,8 +564,9 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
       if (b.hpStart == null && st.hp != null) b.hpStart = st.hp;
       if (st.phase === 'prep') {
         const heartbeat = f.msg === 1 || f.msg === 2;
-        if (!b.lastPrepState || (st.board.length && (!heartbeat || previousBoard !== st.board))) {
-          b.lastPrepState = cloneState(st);
+        // 延迟克隆：仅记录满足条件的最新休整帧序号，循环结束后只对真正缺失开战快照的回合补抓，避免休整期千次全量深拷贝。
+        if (b.lastPrepFrameIdx == null || (st.board.length && (!heartbeat || previousBoard !== st.board))) {
+          b.lastPrepFrameIdx = frameIdx;
         }
       } else if (st.phase === 'battle') {
         if (b.battleStartAbs == null) b.battleStartAbs = f.t;
@@ -579,9 +589,9 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
           if (c.stackCount > prevPeak) b.peakBondStacks.set(c.id, c.stackCount);
         }
       }
-      // 完整战前快照已经另存时，仅需保留末帧的血量、等级及敌情兜底字段。
+      // 完整战前快照已经另存或可延迟回抓时，仅需保留末帧的血量、等级及敌情兜底字段。
       // 逐帧深拷贝战斗伤害和全队信息会显著拖慢历史索引。
-      if (b.firstBattleState || b.lastPrepState) {
+      if (b.firstBattleState || b.lastPrepFrameIdx != null) {
         b.lastState.hp = st.hp;
         b.lastState.term = st.term;
         b.lastState.boss = st.boss && { ...st.boss };
@@ -658,8 +668,34 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
   }
 
   // 并入玩家在监听时按 F8 打下的标记点
-  const markers = loadMarkers(record.file);
+  const markers = briefOnly ? [] : loadMarkers(record.file);
   const sortedBuckets = [...buckets.values()].sort((a, b) => a.round - b.round);
+  // 仅为真正缺失开战有效快照的回合按需补抓休整末期快照（绝大多数正常回合无需触发）
+  const needPrepByIdx = new Map<number, RoundBucket[]>();
+  let maxNeededPrepIdx = -1;
+  for (const b of sortedBuckets) {
+    if (b.lastPrepFrameIdx == null) continue;
+    if (b.firstBattleState && b.firstBattleState.board.length > 0) continue;
+    if (b.lastPrepFrameIdx === frames.length - 1) {
+      b.lastPrepState = cloneState(engine.current);
+      continue;
+    }
+    const list = needPrepByIdx.get(b.lastPrepFrameIdx) ?? [];
+    list.push(b);
+    needPrepByIdx.set(b.lastPrepFrameIdx, list);
+    if (b.lastPrepFrameIdx > maxNeededPrepIdx) maxNeededPrepIdx = b.lastPrepFrameIdx;
+  }
+  if (maxNeededPrepIdx >= 0) {
+    const captureEng = new LiveEngine(chess, seat, detected !== null, { stepSnapshotMode: 'meta' });
+    for (let i = 0; i <= maxNeededPrepIdx; i++) {
+      captureEng.push(frames[i]);
+      const targets = needPrepByIdx.get(i);
+      if (targets) {
+        const snap = cloneState(captureEng.current);
+        for (const tb of targets) tb.lastPrepState = snap;
+      }
+    }
+  }
   for (const mk of markers) {
     let target = sortedBuckets.find((b) => mk.at >= b.startAbs && mk.at <= b.endAbs + 2000);
     if (!target) {
@@ -1093,112 +1129,116 @@ export function buildMatchReview(record: MatchRecord, rawChess: ChessData, asset
     : strategyHistory.map((c) => [c.id, c.band, c.name].join(' ')).join(' ');
   ledger.finish(rounds, financeFallback);
 
-  // 全量 26 盟约目录（供 P5 小盟约推荐自由增删与干员勾选）
-  const shortenBondDesc = (raw: string): string => {
-    const clean = cleanChessText(raw);
-    if (!clean) return '';
-    const lines = clean.split(/\n+/).map((s) => s.trim()).filter(Boolean);
-    const joined = lines[0] || clean;
-    return joined.length > 74 ? `${joined.slice(0, 72)}…` : joined;
-  };
+  // 全量 26 盟约目录（供 P5 小盟约推荐自由增删与干员勾选；生涯摘要模式跳过静态目录与磁盘扫描）
   const covenantCatalog: ReviewCovenantCatalogItem[] = [];
-  for (const [id, def] of chess.bonds.entries()) {
-    const fb = finalBondById.get(id);
-    const activeInMatch = Boolean(fb?.active || (overallBondTier.get(id) ?? 0) > 0);
-    const tierInMatch = Math.max(fb?.tier ?? 0, overallBondTier.get(id) ?? 0);
-    const peakStack = overallBondPeak.get(id) ?? (fb?.stackCount ?? 0);
-    const members = (chess.bondMembers.get(id) || [])
-      .map((m) => ({
-        name: m.name,
-        av: m.av,
-        tier: m.tier,
-        played: playedOrigNames.has(m.name),
-        inFinal: finalOrigNames.has(m.name),
-      }))
-      .sort(
-        (a, b) =>
-          Number(b.inFinal) - Number(a.inFinal) ||
-          Number(b.played) - Number(a.played) ||
-          b.tier - a.tier,
-      );
-    covenantCatalog.push({
-      id,
-      name: def.name,
-      tiers: [...def.tiers],
-      stack: def.stack,
-      bench: def.bench,
-      isFaction: FACTION_BONDS.has(id),
-      desc: cleanChessText(def.desc),
-      shortDesc: shortenBondDesc(def.desc),
-      activeInMatch,
-      tierInMatch,
-      stackInMatch: fb?.stack ? (fb.stackCount ?? null) : null,
-      peakStackInMatch: def.stack ? peakStack : 0,
-      members,
-    });
-  }
-  covenantCatalog.sort(
-    (a, b) =>
-      Number(b.activeInMatch) - Number(a.activeInMatch) ||
-      b.tierInMatch - a.tierInMatch ||
-      b.peakStackInMatch - a.peakStackInMatch ||
-      Number(b.isFaction) - Number(a.isFaction),
-  );
-
   const banMembers: MatchReview['banMembers'] = {};
-  const finalPool = finalBoardState.banPool;
-  for (const bond of [...(finalPool?.bonds ?? []), ...(finalPool?.options ?? []).flatMap((o) => o.bonds)]) {
-    banMembers[bond.id] ??= chess.regularChars
-      .filter((c) => c.bonds.includes(bond.id))
-      .map((c) => ({
-        name: c.name,
-        av: c.av,
-        tier: c.tier,
-        keepBonds: [],
-        allBonds: c.bonds.map((b) => chess.bonds.get(b)?.name ?? b),
-      }));
-  }
-
-  // 全量可穿戴装备目录（仅保留拥有本地高清图标的 70 件实战装备，供 P4 替换凑合装 / 补充推荐装）
-  const equipDirCandidates = [
-    assetsDir ? path.join(assetsDir, 'equipment-icons') : '',
-    path.resolve(__dirname, '..', '..', 'assets', 'equipment-icons'),
-    path.resolve(__dirname, '..', '..', '..', 'assets', 'equipment-icons'),
-  ].filter(Boolean);
-  const equipIconDir = equipDirCandidates.find((d) => fs.existsSync(d)) ?? equipDirCandidates[0];
-  let equipIconNames = new Set<string>();
-  try {
-    equipIconNames = new Set(
-      fs.readdirSync(equipIconDir)
-        .filter((f) => f.endsWith('.png'))
-        .map((f) => f.slice(0, -4)),
-    );
-  } catch { /* ignore */ }
-  const seenEquips = new Set<string>();
   const equipmentCatalog: ReviewEquipmentCatalogItem[] = [];
-  for (const eff of chess.effects.values()) {
-    if (!eff.name || eff.consume || seenEquips.has(eff.name)) continue;
-    if (equipIconNames.size > 0 && !equipIconNames.has(eff.name)) continue;
-    seenEquips.add(eff.name);
-    equipmentCatalog.push({
-      name: eff.name,
-      desc: cleanChessText(eff.desc),
-    });
-  }
-  equipmentCatalog.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+  const operatorCatalog: ReviewOperatorCatalogItem[] = [];
+  if (!briefOnly) {
+    const shortenBondDesc = (raw: string): string => {
+      const clean = cleanChessText(raw);
+      if (!clean) return '';
+      const lines = clean.split(/\n+/).map((s) => s.trim()).filter(Boolean);
+      const joined = lines[0] || clean;
+      return joined.length > 74 ? `${joined.slice(0, 72)}…` : joined;
+    };
+    for (const [id, def] of chess.bonds.entries()) {
+      const fb = finalBondById.get(id);
+      const activeInMatch = Boolean(fb?.active || (overallBondTier.get(id) ?? 0) > 0);
+      const tierInMatch = Math.max(fb?.tier ?? 0, overallBondTier.get(id) ?? 0);
+      const peakStack = overallBondPeak.get(id) ?? (fb?.stackCount ?? 0);
+      const members = (chess.bondMembers.get(id) || [])
+        .map((m) => ({
+          name: m.name,
+          av: m.av,
+          tier: m.tier,
+          played: playedOrigNames.has(m.name),
+          inFinal: finalOrigNames.has(m.name),
+        }))
+        .sort(
+          (a, b) =>
+            Number(b.inFinal) - Number(a.inFinal) ||
+            Number(b.played) - Number(a.played) ||
+            b.tier - a.tier,
+        );
+      covenantCatalog.push({
+        id,
+        name: def.name,
+        tiers: [...def.tiers],
+        stack: def.stack,
+        bench: def.bench,
+        isFaction: FACTION_BONDS.has(id),
+        desc: cleanChessText(def.desc),
+        shortDesc: shortenBondDesc(def.desc),
+        activeInMatch,
+        tierInMatch,
+        stackInMatch: fb?.stack ? (fb.stackCount ?? null) : null,
+        peakStackInMatch: def.stack ? peakStack : 0,
+        members,
+      });
+    }
+    covenantCatalog.sort(
+      (a, b) =>
+        Number(b.activeInMatch) - Number(a.activeInMatch) ||
+        b.tierInMatch - a.tierInMatch ||
+        b.peakStackInMatch - a.peakStackInMatch ||
+        Number(b.isFaction) - Number(a.isFaction),
+    );
 
-  // 全量卫戍协议干员目录（供 P4 补充本局未买到的上位/平替核心干员）
-  const operatorCatalog: ReviewOperatorCatalogItem[] = [...chess.charTraits.values()]
-    .filter((t) => Boolean(t.name))
-    .map((t) => ({
-      name: t.name,
-      av: t.av || '',
-      tier: t.tier || 0,
-      bonds: [...(t.bonds || [])],
-      traitNormal: t.normalDesc || '',
-      traitElite: t.eliteDesc || '',
-    }))
-    .sort((a, b) => b.tier - a.tier || a.name.localeCompare(b.name, 'zh-CN'));
+    const finalPool = finalBoardState.banPool;
+    for (const bond of [...(finalPool?.bonds ?? []), ...(finalPool?.options ?? []).flatMap((o) => o.bonds)]) {
+      banMembers[bond.id] ??= chess.regularChars
+        .filter((c) => c.bonds.includes(bond.id))
+        .map((c) => ({
+          name: c.name,
+          av: c.av,
+          tier: c.tier,
+          keepBonds: [],
+          allBonds: c.bonds.map((b) => chess.bonds.get(b)?.name ?? b),
+        }));
+    }
+
+    // 全量可穿戴装备目录（仅保留拥有本地高清图标的 70 件实战装备，供 P4 替换凑合装 / 补充推荐装）
+    const equipDirCandidates = [
+      assetsDir ? path.join(assetsDir, 'equipment-icons') : '',
+      path.resolve(__dirname, '..', '..', 'assets', 'equipment-icons'),
+      path.resolve(__dirname, '..', '..', '..', 'assets', 'equipment-icons'),
+    ].filter(Boolean);
+    const equipIconDir = equipDirCandidates.find((d) => fs.existsSync(d)) ?? equipDirCandidates[0];
+    let equipIconNames = new Set<string>();
+    try {
+      equipIconNames = new Set(
+        fs.readdirSync(equipIconDir)
+          .filter((f) => f.endsWith('.png'))
+          .map((f) => f.slice(0, -4)),
+      );
+    } catch { /* ignore */ }
+    const seenEquips = new Set<string>();
+    for (const eff of chess.effects.values()) {
+      if (!eff.name || eff.consume || seenEquips.has(eff.name)) continue;
+      if (equipIconNames.size > 0 && !equipIconNames.has(eff.name)) continue;
+      seenEquips.add(eff.name);
+      equipmentCatalog.push({
+        name: eff.name,
+        desc: cleanChessText(eff.desc),
+      });
+    }
+    equipmentCatalog.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
+
+    // 全量卫戍协议干员目录（供 P4 补充本局未买到的上位/平替核心干员）
+    for (const t of chess.charTraits.values()) {
+      if (!t.name) continue;
+      operatorCatalog.push({
+        name: t.name,
+        av: t.av || '',
+        tier: t.tier || 0,
+        bonds: [...(t.bonds || [])],
+        traitNormal: t.normalDesc || '',
+        traitElite: t.eliteDesc || '',
+      });
+    }
+    operatorCatalog.sort((a, b) => b.tier - a.tier || a.name.localeCompare(b.name, 'zh-CN'));
+  }
 
   // 升本节奏自动提取（P3 升本回合阵容概览默认数据，参考游戏内玩家面板）
   const upgradeSteps: ReviewUpgradeStep[] = [];

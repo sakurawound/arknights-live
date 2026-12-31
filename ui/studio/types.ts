@@ -1,4 +1,4 @@
-import type { LiveStatus, OverlayPreferences, OverlayRuntimeStatus, SimViewState, ViewState } from '@shared/types';
+import type { LiveStatus, OperatorRangeMap, OverlayPreferences, OverlayRuntimeStatus, SimViewState, ViewState } from '@shared/types';
 import type { RoundMark, Step } from '../../src/engine/engine';
 import type { SimPreferences } from '../../src/main/sim-service';
 import type { VideoPreferences } from '../../src/live/video-prefs';
@@ -175,6 +175,7 @@ export interface StudioBridgeApi {
   minimizeToTray: () => Promise<void>;
   terrainMap: (levelId: string, stage: string) => Promise<unknown>;
   routeData: () => Promise<unknown>;
+  operatorRanges?: () => Promise<OperatorRangeMap>;
   listRecords: () => Promise<RecordSummary[]>;
   listFavorites: () => Promise<string[]>;
   setFavorite: (file: string, favorite: boolean) => Promise<boolean>;
@@ -250,12 +251,8 @@ export interface StudioBridgeApi {
   setSimPreferences: (change: Partial<SimPreferences>) => Promise<SimPreferences | null>;
   onSimState: (cb: (state: SimViewState) => void) => () => void;
   updaterState?: () => Promise<import('../../src/main/updater').UpdateState | null>;
-  updaterRepair?: () => Promise<import('../../src/main/updater').UpdateState | null>;
   updaterCheck?: () => Promise<import('../../src/main/updater').UpdateState | null>;
-  updaterDownload?: () => Promise<import('../../src/main/updater').UpdateState | null>;
-  updaterCancel?: () => Promise<import('../../src/main/updater').UpdateState | null>;
-  updaterApply?: () => Promise<import('../../src/main/updater').ApplyUpdateResult>;
-  updaterOpenUrl?: (url: string) => Promise<boolean>;
+  updaterOpenUrl?: (url?: string) => Promise<boolean>;
   onUpdaterState?: (cb: (state: import('../../src/main/updater').UpdateState) => void) => () => void;
   pluginsState?: () => Promise<import('../../src/main/plugins/types').PluginRuntimeSnapshot>;
   getPluginTheme?: () => Promise<import('../../src/main/plugins/types').ActiveThemePayload | null>;

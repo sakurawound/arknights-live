@@ -647,7 +647,7 @@ export function computeRoundMarks(frames: Frame[], chess: ChessData, seat: numbe
   const marks: RoundMark[] = [];
   const detected = detectSeat(frames);
   const activeChess = resolveChessData(chess, { frames });
-  const probe = new LiveEngine(activeChess, detected ?? seat, detected !== null);
+  const probe = new LiveEngine(activeChess, detected ?? seat, detected !== null, { stepSnapshotMode: 'meta' });
   const pendingDecision = new Set<number>();
   const hasRound = new Set<number>();
   const hasDecision = new Set<number>();
@@ -889,6 +889,7 @@ export class LiveEngine {
   private roundEnemyTypes = new Map<number, string>();
   private roundEnemyEffects = new Map<number, Array<{ id: string; count: number }>>();
   private versionLocked = false;
+  private readonly stepSnapshotMode: 'full' | 'meta' | 'review';
 
   constructor(
     private data: ChessData,
@@ -898,7 +899,9 @@ export class LiveEngine {
      * 实时监听时只有默认值（4）→ 不可信，优先认 302 接收座位，再以 306 / 布局比对兜底。
      */
     seatConfirmed = false,
+    options?: { stepSnapshotMode?: 'full' | 'meta' | 'review' },
   ) {
+    this.stepSnapshotMode = options?.stepSnapshotMode ?? 'full';
     const seatResolver = (seat: number | null, chess: number): ResolvedUnitIdentity => this.resolveUnit(seat, chess);
     this.damageTracker = new DamageTracker(data, seatResolver);
     this.state.damage = this.damageTracker.rounds;
@@ -3823,6 +3826,25 @@ export class LiveEngine {
   ): void {
     if (this.state.round === 0 && kind !== 'start' && kind !== 'prematch') return; // 还没进入对局
     this.lastStepAt = at;
+    const src = view ?? this.state;
+    let stepState: ViewState;
+    if (this.stepSnapshotMode === 'meta') {
+      stepState = { round: src.round, phase: src.phase } as ViewState;
+    } else if (this.stepSnapshotMode === 'review') {
+      stepState = {
+        round: src.round,
+        phase: src.phase,
+        hp: src.hp,
+        gold: src.gold,
+        term: src.term,
+        ...(kind === 'result' && src.battle ? { battle: { ...src.battle } } : {}),
+        ...(kind === 'decision' && src.decision
+          ? { decision: { ...src.decision, options: src.decision.options.map((o) => ({ ...o })) } }
+          : {}),
+      } as ViewState;
+    } else {
+      stepState = cloneViewState(src);
+    }
     const step: Step = {
       id: ++this.stepSeq,
       ...(product ? { product: { ...product } } : {}),
@@ -3830,20 +3852,34 @@ export class LiveEngine {
       kind,
       label,
       detail,
-      state: view ? cloneViewState(view) : cloneViewState(this.state),
+      state: stepState,
     };
     out.push(step);
   }
 }
 
 function cloneViewState(s: ViewState): ViewState {
-  // wavePlan（303 生成后不可变）、banPool、covenantAttribution 与 predictedLayers 浅共享，避免高频步骤重复序列化。
-  const { wavePlan, banPool, covenantAttribution, predictedLayers, ...rest } = s;
+  // wavePlan（303 生成后不可变）、banPool、covenantAttribution、predictedLayers 与已定格的历史协防回合浅共享，避免高频步骤重复序列化。
+  const { wavePlan, banPool, covenantAttribution, predictedLayers, assistances, assistance, ...rest } = s;
   const copy = clone(rest) as ViewState;
   copy.wavePlan = wavePlan;
   copy.banPool = banPool;
   copy.covenantAttribution = covenantAttribution;
   copy.predictedLayers = predictedLayers;
+  let activeAssistCopy: ViewState['assistance'] = null;
+  if (Array.isArray(assistances) && assistances.length) {
+    copy.assistances = assistances.map((a) => {
+      if (a === assistance || a.status === 'live') {
+        const cloned = clone(a);
+        if (a === assistance) activeAssistCopy = cloned;
+        return cloned;
+      }
+      return a;
+    });
+  } else {
+    copy.assistances = [];
+  }
+  copy.assistance = assistance ? (activeAssistCopy ?? clone(assistance)) : null;
   return copy;
 }
 

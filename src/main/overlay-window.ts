@@ -64,6 +64,35 @@ function nativeHandleString(win: BrowserWindow | null): string | null {
   }
 }
 
+function slimAssistRound(a: any): any {
+  if (!a || typeof a !== 'object') return a;
+  return {
+    ...a,
+    enemies: [],
+    enemiesByType: [],
+    players: Array.isArray(a.players) ? a.players.map((p: any) => (p && typeof p === 'object' ? { ...p, enemies: [] } : p)) : a.players,
+  };
+}
+
+function slimOverlayFramePayload(payload: unknown): unknown {
+  if (!payload || typeof payload !== 'object') return payload;
+  const obj = payload as Record<string, unknown>;
+  const st = obj.state;
+  if (!st || typeof st !== 'object') return payload;
+  const sv = st as Record<string, unknown>;
+  const hasAssistances = Array.isArray(sv.assistances) && sv.assistances.length > 0;
+  const hasAssistance = Boolean(sv.assistance);
+  if (!hasAssistances && !hasAssistance) return payload;
+  return {
+    ...obj,
+    state: {
+      ...sv,
+      assistances: hasAssistances ? (sv.assistances as any[]).map(slimAssistRound) : sv.assistances,
+      assistance: hasAssistance ? slimAssistRound(sv.assistance) : sv.assistance,
+    },
+  };
+}
+
 function sameRect(a: Rect | null, b: Rect | null): boolean {
   return Boolean(a && b && a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height);
 }
@@ -108,7 +137,7 @@ export class OverlayController {
   private lastWaveToggleAt = 0;
   private lastEscAt = 0;
   private calibrating = false;
-  private modalTab: 'sim' | 'team' | 'attr' | null = null;
+  private modalTab: 'sim' | 'team' | 'attr' | 'boss' | null = null;
   private lastAppliedInteractive: boolean | null = null;
   private lastEscCaptureActive = false;
 
@@ -123,6 +152,9 @@ export class OverlayController {
   private lastThemePayload: unknown = null;
   private lastStatusSig = '';
   private lastCursorSig = '';
+  private lastRawGeomSig = '';
+  private lastOverlayTopmostAt = 0;
+  private lastRailTopmostAt = 0;
   private lastFgActive = false;
   private loggedVisible = false;
   private lastHideLogKey = '';
@@ -180,7 +212,10 @@ export class OverlayController {
     }
     const collapseChanged = previous.collapsed !== this.prefs.collapsed;
     const railChanged = previous.railEnabled !== this.prefs.railEnabled;
-    if (collapseChanged || railChanged) this.syncRail();
+    if (collapseChanged || railChanged) {
+      this.lastRawGeomSig = '';
+      this.syncRail();
+    }
     if (collapseChanged) {
       // 移除旧热区后先交还鼠标。收起时关闭所有编辑态和弹窗，避免空白画布继续拦截游戏输入。
       this.hoverInteractive = false;
@@ -304,6 +339,9 @@ export class OverlayController {
     this.lastDiscoverEmptyLogged = false;
     this.lastHideLogKey = '';
     this.loggedVisible = false;
+    this.lastRawGeomSig = '';
+    this.lastOverlayTopmostAt = 0;
+    this.lastRailTopmostAt = 0;
     this.lastModeLogSig = '';
     this.ensureWindows();
     if (hwnd && /^(?:\d+|0x[0-9a-f]+)$/i.test(hwnd)) {
@@ -541,8 +579,8 @@ export class OverlayController {
   }
 
   openModal(tab: unknown): void {
-    const clean: 'sim' | 'team' | 'attr' | null =
-      tab === 'sim' || tab === 'team' || tab === 'attr' ? tab : null;
+    const clean: 'sim' | 'team' | 'attr' | 'boss' | null =
+      tab === 'sim' || tab === 'team' || tab === 'attr' || tab === 'boss' ? tab : null;
     if (clean && this.prefs.collapsed) this.setPreferences({ collapsed: false });
     this.modalTab = clean;
     this.syncClickThrough();
@@ -595,12 +633,13 @@ export class OverlayController {
   }
 
   updateFrame(payload: unknown): void {
-    this.lastFramePayload = payload;
+    const slim = slimOverlayFramePayload(payload);
+    this.lastFramePayload = slim;
     if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed()) {
-      this.overlayWin.webContents.send('overlay:frame', payload);
+      this.overlayWin.webContents.send('overlay:frame', slim);
     }
     if (this.railReady && this.railWin && !this.railWin.isDestroyed()) {
-      this.railWin.webContents.send('rail:frame', payload);
+      this.railWin.webContents.send('rail:frame', slim);
     }
   }
 
@@ -699,50 +738,75 @@ export class OverlayController {
     this.lastHideLogKey = '';
     this.setFgActive(true);
 
-    const clientDip = this.opts.displays.screenToDipRect(null, rawClient);
-    const outerDip = this.opts.displays.screenToDipRect(null, sample);
-    const display = this.opts.displays.getDisplayMatching(clientDip);
-    const fullscreen = isFullscreenClient(clientDip, display.bounds);
-    this.lastMode = fullscreen ? 'fullscreen' : 'windowed';
-
-    this.ensureWindows();
-    this.applyOverlayBounds(clientDip);
+    const now = Date.now();
+    const rawGeomSig = `${sample.x},${sample.y},${sample.width},${sample.height}|${rawClient.x},${rawClient.y},${rawClient.width},${rawClient.height}|${sample.clientSource ?? ''}`;
     const wasHidden = !this.loggedVisible;
-    if (this.overlayWin && !this.overlayWin.isDestroyed() && !this.overlayWin.isVisible()) {
-      this.overlayWin.showInactive();
-    }
-    this.overlayWin?.setAlwaysOnTop(true, 'screen-saver');
-    this.syncClickThrough();
+    const geomChanged =
+      wasHidden ||
+      rawGeomSig !== this.lastRawGeomSig ||
+      !this.overlayWin ||
+      this.overlayWin.isDestroyed() ||
+      !this.overlayWin.isVisible();
 
-    const railPlacement = fullscreen ? null : computeRailPlacement(outerDip, display.workArea, display.bounds, 'right');
-    this.availableRailBounds = railPlacement?.bounds ?? null;
-    if (sample.f8Pressed) this.triggerF8Mark('probe');
-    if (sample.f9Pressed) this.toggleHotkeyUnlock('probe');
-    if (sample.f10Pressed) this.toggleDrawer('probe');
-    if (sample.waveTogglePressed && this.prefs.expandShortcut === '`') this.toggleWavePlanExpand('probe');
-    if (sample.escPressed) this.handleEscape('probe');
+    if (geomChanged) {
+      this.lastRawGeomSig = rawGeomSig;
+      const clientDip = this.opts.displays.screenToDipRect(null, rawClient);
+      const outerDip = this.opts.displays.screenToDipRect(null, sample);
+      const display = this.opts.displays.getDisplayMatching(clientDip);
+      const fullscreen = isFullscreenClient(clientDip, display.bounds);
+      this.lastMode = fullscreen ? 'fullscreen' : 'windowed';
 
-    this.syncRail();
-    const railReason = this.prefs.collapsed ? 'collapsed'
-      : this.railVisible && railPlacement ? `shown:${railPlacement.side}`
-      : describeRailHideReason(this.prefs.railEnabled, outerDip, display.workArea, display.bounds);
-    const modeSig = `${this.targetHwnd}:${this.lastMode}:${this.railVisible}:${railReason}:${sample.clientSource ?? ''}:${clientDip.width}x${clientDip.height}`;
-    if (wasHidden || modeSig !== this.lastModeLogSig) {
-      this.loggedVisible = true;
-      this.lastModeLogSig = modeSig;
-      this.log('info', wasHidden ? 'show' : 'layout-change', {
-        targetHwnd: this.targetHwnd,
-        title: this.targetTitle,
-        mode: this.lastMode,
-        railVisible: this.railVisible,
-        railReason,
-        ...(sample.clientSource ? { clientSource: sample.clientSource } : {}),
-        client: `${clientDip.x},${clientDip.y} ${clientDip.width}x${clientDip.height}`,
-        rawClient: `${rawClient.x},${rawClient.y} ${rawClient.width}x${rawClient.height}`,
-        outer: `${outerDip.x},${outerDip.y} ${outerDip.width}x${outerDip.height}`,
-        workArea: `${display.workArea.x},${display.workArea.y} ${display.workArea.width}x${display.workArea.height}`,
-      });
+      this.ensureWindows();
+      this.applyOverlayBounds(clientDip);
+      if (this.overlayWin && !this.overlayWin.isDestroyed() && !this.overlayWin.isVisible()) {
+        this.overlayWin.showInactive();
+      }
+      this.overlayWin?.setAlwaysOnTop(true, 'screen-saver');
+      this.lastOverlayTopmostAt = now;
+      this.syncClickThrough();
+
+      const railPlacement = fullscreen ? null : computeRailPlacement(outerDip, display.workArea, display.bounds, 'right');
+      this.availableRailBounds = railPlacement?.bounds ?? null;
+      this.syncRail(true, now);
+
+      const railReason = this.prefs.collapsed ? 'collapsed'
+        : this.railVisible && railPlacement ? `shown:${railPlacement.side}`
+        : describeRailHideReason(this.prefs.railEnabled, outerDip, display.workArea, display.bounds);
+      const modeSig = `${this.targetHwnd}:${this.lastMode}:${this.railVisible}:${railReason}:${sample.clientSource ?? ''}:${clientDip.width}x${clientDip.height}`;
+      if (wasHidden || modeSig !== this.lastModeLogSig) {
+        this.loggedVisible = true;
+        this.lastModeLogSig = modeSig;
+        this.log('info', wasHidden ? 'show' : 'layout-change', {
+          targetHwnd: this.targetHwnd,
+          title: this.targetTitle,
+          mode: this.lastMode,
+          railVisible: this.railVisible,
+          railReason,
+          ...(sample.clientSource ? { clientSource: sample.clientSource } : {}),
+          client: `${clientDip.x},${clientDip.y} ${clientDip.width}x${clientDip.height}`,
+          rawClient: `${rawClient.x},${rawClient.y} ${rawClient.width}x${rawClient.height}`,
+          outer: `${outerDip.x},${outerDip.y} ${outerDip.width}x${outerDip.height}`,
+          workArea: `${display.workArea.x},${display.workArea.y} ${display.workArea.width}x${display.workArea.height}`,
+        });
+      }
+    } else {
+      // 几何与前台未变化时走 40Hz 光标快路径：仅以 1.5s 低频重申置顶，避免频繁 SetWindowPos 抖动 DWM
+      if (now - this.lastOverlayTopmostAt >= 1500) {
+        this.overlayWin?.setAlwaysOnTop(true, 'screen-saver');
+        this.lastOverlayTopmostAt = now;
+      }
+      if (this.railVisible && this.railWin && !this.railWin.isDestroyed() && now - this.lastRailTopmostAt >= 1500) {
+        this.railWin.setAlwaysOnTop(true, 'floating');
+        this.lastRailTopmostAt = now;
+      }
     }
+
+    let hotkeyTriggered = false;
+    if (sample.f8Pressed) { this.triggerF8Mark('probe'); hotkeyTriggered = true; }
+    if (sample.f9Pressed) { this.toggleHotkeyUnlock('probe'); hotkeyTriggered = true; }
+    if (sample.f10Pressed) { this.toggleDrawer('probe'); hotkeyTriggered = true; }
+    if (sample.waveTogglePressed && this.prefs.expandShortcut === '`') { this.toggleWavePlanExpand('probe'); hotkeyTriggered = true; }
+    if (sample.escPressed) { this.handleEscape('probe'); hotkeyTriggered = true; }
 
     if (this.overlayReady && this.overlayWin && !this.overlayWin.isDestroyed() && sample.cursor && rawClient.width > 0 && rawClient.height > 0) {
       const nx = (sample.cursor.x - rawClient.x) / rawClient.width;
@@ -759,7 +823,7 @@ export class OverlayController {
       }
     }
 
-    this.emitStatus();
+    if (geomChanged || hotkeyTriggered) this.emitStatus();
   }
 
   private isUnlocked(): boolean {
@@ -865,7 +929,7 @@ export class OverlayController {
     this.overlayWin.setBounds(bounds, false);
   }
 
-  private syncRail(): void {
+  private syncRail(forceTopmost = false, now = Date.now()): void {
     const rail = this.railWin;
     this.railVisible = false;
     if (!rail || rail.isDestroyed()) return;
@@ -873,9 +937,14 @@ export class OverlayController {
       if (rail.isVisible()) rail.hide();
       return;
     }
+    const wasVisible = rail.isVisible();
+    const boundsChanged = !sameRect(this.lastRailBounds, this.availableRailBounds);
     this.applyRailBounds(this.availableRailBounds);
-    rail.setAlwaysOnTop(true, 'floating');
-    if (!rail.isVisible()) rail.showInactive();
+    if (forceTopmost || !wasVisible || boundsChanged || now - this.lastRailTopmostAt >= 1500) {
+      rail.setAlwaysOnTop(true, 'floating');
+      this.lastRailTopmostAt = now;
+    }
+    if (!wasVisible) rail.showInactive();
     this.railVisible = true;
   }
 
@@ -909,6 +978,9 @@ export class OverlayController {
   private hideBoth(reason?: string, meta?: Record<string, unknown>): void {
     const wasVisible = this.loggedVisible;
     this.loggedVisible = false;
+    this.lastRawGeomSig = '';
+    this.lastOverlayTopmostAt = 0;
+    this.lastRailTopmostAt = 0;
     this.availableRailBounds = null;
     this.setFgActive(false);
     this.railVisible = false;
@@ -1060,6 +1132,9 @@ export class OverlayController {
     this.lastReprobeFg = '';
     this.lastHideLogKey = '';
     this.loggedVisible = false;
+    this.lastRawGeomSig = '';
+    this.lastOverlayTopmostAt = 0;
+    this.lastRailTopmostAt = 0;
     this.lastModeLogSig = '';
     this.log('info', 'attach target window', {
       hwnd,

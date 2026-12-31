@@ -119,6 +119,9 @@ export function Piece({ unit: u, top = 0, size = 52 }: { unit: Unit; top?: numbe
   );
 }
 
+let chartsPromise: Promise<typeof import('./charts')> | null = null;
+const loadCharts = () => (chartsPromise ??= import('./charts'));
+
 type PlotProps = {
   className?: string;
   option: EChartsCoreOption;
@@ -134,6 +137,12 @@ export function Plot({ className = 'chart-box', option, pick, count = 0, highlig
   handler.current = pick;
   const hoverRef = useRef(onHover);
   hoverRef.current = onHover;
+  const optionRef = useRef(option);
+  optionRef.current = option;
+  const countRef = useRef(count);
+  countRef.current = count;
+  const setupRef = useRef(setup);
+  setupRef.current = setup;
   const chartRef = useRef<ReturnType<typeof import('./charts').init> | undefined>(undefined);
   const lit = useRef('');
   useEffect(() => {
@@ -147,6 +156,24 @@ export function Plot({ className = 'chart-box', option, pick, count = 0, highlig
     } else chart.dispatchAction({ type: 'hideTip' });
   }, [highlight]);
   useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    lit.current = '';
+    chart.setOption(
+      {
+        animation: false,
+        textStyle: { fontFamily: 'Bahnschrift, Microsoft YaHei UI' },
+        ...option,
+      },
+      { notMerge: true },
+    );
+    if (highlight) {
+      lit.current = highlight;
+      chart.dispatchAction({ type: 'highlight', seriesIndex: 0, name: highlight });
+      chart.dispatchAction({ type: 'showTip', seriesIndex: 0, name: highlight });
+    }
+  }, [option]);
+  useEffect(() => {
     let closed = false;
     const node = host.current!;
     let chart: ReturnType<typeof import('./charts').init> | undefined;
@@ -156,26 +183,30 @@ export function Plot({ className = 'chart-box', option, pick, count = 0, highlig
         chart.resize();
         return;
       }
-      const { init } = await import('./charts');
+      const { init } = await loadCharts();
       if (closed || chart || !node.clientWidth || !node.clientHeight) return;
       chart = init(node);
       chartRef.current = chart;
       lit.current = '';
-      chart.setOption({
-        animation: false,
-        textStyle: { fontFamily: 'Bahnschrift, Microsoft YaHei UI' },
-        ...option,
-      });
+      chart.setOption(
+        {
+          animation: false,
+          textStyle: { fontFamily: 'Bahnschrift, Microsoft YaHei UI' },
+          ...optionRef.current,
+        },
+        { notMerge: true },
+      );
       chart.on('mouseover', (p: { name?: string }) => hoverRef.current?.(p.name ?? ''));
       chart.on('mouseout', () => hoverRef.current?.(''));
-      setup?.(chart);
-      if (count)
-        chart.getZr().on('click', (event) => {
-          const xy = [event.offsetX, event.offsetY];
-          if (!chart?.containPixel('grid', xy)) return;
-          const index = chart.convertFromPixel({ xAxisIndex: 0 }, xy[0]) as number;
-          if (index >= 0 && index < count) handler.current?.(index);
-        });
+      setupRef.current?.(chart);
+      chart.getZr().on('click', (event) => {
+        const curCount = countRef.current;
+        if (!curCount) return;
+        const xy = [event.offsetX, event.offsetY];
+        if (!chart?.containPixel('grid', xy)) return;
+        const index = chart.convertFromPixel({ xAxisIndex: 0 }, xy[0]) as number;
+        if (index >= 0 && index < curCount) handler.current?.(index);
+      });
     });
     observer.observe(node);
     return () => {
@@ -184,7 +215,7 @@ export function Plot({ className = 'chart-box', option, pick, count = 0, highlig
       chart?.dispose();
       chartRef.current = undefined;
     };
-  }, [option, count]);
+  }, []);
   return <div ref={host} class={className} />;
 }
 

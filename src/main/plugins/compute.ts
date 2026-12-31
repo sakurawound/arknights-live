@@ -135,6 +135,11 @@ export class ComputeRegistry implements SimHost {
     this.exact?.setIdlePolicy?.(policy);
   }
 
+  prepareBoss(gameVersion?: string): void {
+    if (this.closed || this.external) return;
+    this.host.prepareBoss?.(gameVersion);
+  }
+
   private fallback(job: SimJob) {
     const builtin = this.builtin;
     // 配置了其他 SP_ROOT 时，发行包样本不能记到该引擎的校准账本。

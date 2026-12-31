@@ -4,12 +4,14 @@ import type { ComponentChildren } from 'preact';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { MatchReview, LocalHistoryMatchItem } from '@engine/review';
 import { Companion, Settings, type CompanionProps } from './Companion';
+import { BossRouteMap } from '@shared/BossRouteMap';
+import type { OperatorRangeMap, ViewState } from '@shared/types';
 import { PreviewBar } from '../components/PreviewBar';
 import { UpdateBar } from '../components/UpdateBar';
 import { UpdateNotesModal } from '../components/UpdateNotesModal';
 import { GuidePage } from './GuidePage';
 import { PluginManagerSection } from '../settings/PluginManagerSection';
-import type { RecordSummary } from '../types';
+import type { RecordSummary, TerrainBundle } from '../types';
 import { Detail, MatchBar } from './Detail';
 import { FavoriteButton, FavoriteFeedback, isFavorite, useFavorites } from './Favorites';
 import { Overview } from './Overview';
@@ -66,6 +68,10 @@ type Props = {
   /** 棋盘正在回放的记录；实时画面时为空。 */
   boardFile: string | null;
   onCloseBoard: () => void;
+  assetsBase: string;
+  routeData: unknown;
+  bossTerrainBundle: TerrainBundle | null;
+  liveState: ViewState | null;
 };
 
 function useHistory(records: RecordSummary[], rescan: number) {
@@ -116,12 +122,36 @@ function useHistory(records: RecordSummary[], rescan: number) {
   return { matches, loading, done, failed };
 }
 export function Career(props: Props) {
-  const { saved, rescan, companion: l, records, guideRequest, onReplay, board, boardFile, onCloseBoard } = props;
+  const {
+    saved,
+    rescan,
+    companion: l,
+    records,
+    guideRequest,
+    onReplay,
+    board,
+    boardFile,
+    onCloseBoard,
+    assetsBase,
+    routeData,
+    bossTerrainBundle,
+    liveState,
+  } = props;
   const boardOpen = Boolean(board);
   const [cloud, setCloud] = useState<SklandGarrisonSummary | null>(null);
   const [scope, setScope] = useState('both');
   const [notice, setNotice] = useState('');
   const [updateNotesOpen, setUpdateNotesOpen] = useState(false);
+  const [bossRoutesOpen, setBossRoutesOpen] = useState(false);
+  const [operatorRanges, setOperatorRanges] = useState<OperatorRangeMap | null>(null);
+  useEffect(() => {
+    if (!bossRoutesOpen || operatorRanges) return;
+    let alive = true;
+    void window.api?.operatorRanges?.().then((m) => {
+      if (alive && m) setOperatorRanges(m);
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, [bossRoutesOpen, operatorRanges]);
   const handled = useRef('');
 
   const [page, setPage] = useState<(typeof tabs)[number]>('总览');
@@ -272,16 +302,17 @@ export function Career(props: Props) {
     }
   }, [record?.id, open]);
   useEffect(() => {
-    if (!panel && !drawer) return;
+    if (!panel && !drawer && !bossRoutesOpen) return;
     const close = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setPanel('');
         setDrawer(false);
+        setBossRoutesOpen(false);
       }
     };
     window.addEventListener('keydown', close);
     return () => window.removeEventListener('keydown', close);
-  }, [panel, drawer]);
+  }, [panel, drawer, bossRoutesOpen]);
   // 棋盘放在对局页里：打开时切到对局，离开对局页就关掉。
   useEffect(() => {
     if (!boardOpen) return;
@@ -416,6 +447,14 @@ export function Career(props: Props) {
             </nav>
           </div>
           <div class="topbar-right">
+            <button
+              type="button"
+              class={bossRoutesOpen ? 'btn-accent' : 'btn-ghost'}
+              onClick={() => setBossRoutesOpen(true)}
+              title="查看 R14 常规首领与 R15 隐秘首领全部 16 位 Boss 路线图"
+            >
+              Boss 路线
+            </button>
             {l.devMode && (
               <button class={examples ? 'btn-accent' : 'btn-ghost'} data-demo onClick={toggleExamples}>
                 {examples ? '演示数据 · 返回本地' : '演示预览'}
@@ -519,11 +558,8 @@ export function Career(props: Props) {
           state={l.updateState}
           dismissedKey={l.dismissedUpdateKey}
           showError={l.showUpdateErrorBar}
-          applyError={l.updateApplyError}
-          onDownload={l.onUpdateDownload}
-          onCancel={l.onUpdateCancel}
-          onApply={l.onUpdateApply}
-          onRetry={l.updateState?.repair ? l.onRepair : l.onUpdateDownload}
+          openError={l.updateOpenError}
+          onRetry={l.onUpdateCheck}
           onOpenUrl={l.onUpdateOpenUrl}
           onOpenNotes={() => setUpdateNotesOpen(true)}
           onDismiss={l.onDismissUpdate}
@@ -808,10 +844,50 @@ export function Career(props: Props) {
         open={updateNotesOpen}
         state={l.updateState}
         onClose={() => setUpdateNotesOpen(false)}
-        onDownload={l.onUpdateDownload}
-        onApply={l.onUpdateApply}
         onOpenUrl={l.onUpdateOpenUrl}
       />
+      {bossRoutesOpen && (
+        <div
+          class="st-modal-mask"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Boss 路线图鉴"
+          onClick={() => setBossRoutesOpen(false)}
+        >
+          <div
+            class="st-modal-card"
+            style={{ width: 'min(900px, 92vw)', maxWidth: '92vw' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div class="st-modal-head">
+              <div class="st-modal-title-wrap">
+                <h3>R14 / R15 首领路线图鉴</h3>
+                <div class="st-modal-meta">
+                  <span>覆盖全部 10 位 R14 常规首领与 6 位 R15 隐秘首领（含联机/单人模式）</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                class="st-modal-close"
+                aria-label="关闭"
+                onClick={() => setBossRoutesOpen(false)}
+              >
+                ×
+              </button>
+            </div>
+            <div class="st-modal-body" style={{ padding: '12px 14px' }}>
+              <BossRouteMap
+                routeData={routeData}
+                terrainBundle={bossTerrainBundle}
+                assetsBase={assetsBase}
+                state={liveState}
+                operatorRanges={operatorRanges}
+                allowCatalogSwitch
+              />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

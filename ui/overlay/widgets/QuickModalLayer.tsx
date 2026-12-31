@@ -1,14 +1,21 @@
+import { BossRouteMap, type BossTerrainBundle } from '@shared/BossRouteMap';
+import type { SolvedEnemyRoute } from '@shared/routes-solver';
 import { BountyVerdict, SimDetails } from '@shared/SimInsights';
 import { useState } from 'preact/hooks';
-import type { SimViewState, ViewState } from '@shared/types';
+import type { OperatorRangeMap, SimViewState, ViewState } from '@shared/types';
 
-export type QuickModalTab = 'sim' | 'team' | 'attr';
+export type QuickModalTab = 'sim' | 'team' | 'attr' | 'boss';
 
 interface Props {
   tab: QuickModalTab | null;
   state: ViewState;
   sim: SimViewState | null;
   assetsBase: string;
+  routeData?: unknown;
+  operatorRanges?: OperatorRangeMap | null;
+  bossTerrainBundle?: BossTerrainBundle | null;
+  bossFocus?: { round: 14 | 15; bossId?: string | null } | null;
+  highlightRoutes?: SolvedEnemyRoute[] | null;
   onSelectTab: (tab: QuickModalTab) => void;
   onClose: () => void;
   onRerunSim: () => void;
@@ -24,14 +31,31 @@ function avatarUrl(assetsBase: string, av: string): string {
   return `${assetsBase}/operator-avatars/${encodeURIComponent(av)}.png`;
 }
 
-export function QuickModalLayer({ tab, state, sim, assetsBase, onSelectTab, onClose, onRerunSim }: Props) {
+export function QuickModalLayer({
+  tab,
+  state,
+  sim,
+  assetsBase,
+  routeData,
+  operatorRanges,
+  bossTerrainBundle,
+  bossFocus,
+  highlightRoutes,
+  onSelectTab,
+  onClose,
+  onRerunSim,
+}: Props) {
   const [attrScope, setAttrScope] = useState<'total' | 'round'>('total');
 
   if (!tab) return null;
 
   return (
     <div class="ov-modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div class="ov-modal-card ov-tactical" data-interactive-surface="1">
+      <div
+        class="ov-modal-card ov-tactical"
+        data-interactive-surface="1"
+        style={tab === 'boss' ? { width: 'min(860px, 92vw)', maxWidth: '92vw' } : undefined}
+      >
         <div class="ov-modal-head">
           <div style={{ display: 'flex', gap: '6px' }}>
             <button
@@ -51,6 +75,12 @@ export function QuickModalLayer({ tab, state, sim, assetsBase, onSelectTab, onCl
               onClick={() => onSelectTab('attr')}
             >
               盟约归因
+            </button>
+            <button
+              class={`ov-tab-btn ${tab === 'boss' ? 'on' : ''}`}
+              onClick={() => onSelectTab('boss')}
+            >
+              Boss 路线
             </button>
           </div>
           <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -77,6 +107,19 @@ export function QuickModalLayer({ tab, state, sim, assetsBase, onSelectTab, onCl
           {tab === 'sim' && <SimTab sim={sim} />}
           {tab === 'team' && <TeamTab state={state} assetsBase={assetsBase} />}
           {tab === 'attr' && <AttrTab state={state} scope={attrScope} />}
+          {tab === 'boss' && (
+            <BossRouteMap
+              routeData={routeData}
+              terrainBundle={bossTerrainBundle ?? null}
+              assetsBase={assetsBase}
+              state={state}
+              operatorRanges={operatorRanges}
+              initialRound={bossFocus?.round}
+              initialBossId={bossFocus?.bossId}
+              highlightRoutes={highlightRoutes}
+              allowCatalogSwitch
+            />
+          )}
         </div>
       </div>
     </div>

@@ -1,5 +1,4 @@
 import type { ComponentChildren } from 'preact';
-import { repairView } from '@shared/updater-ui';
 import { useRef, useState } from 'preact/hooks';
 import type { LiveStatus, OverlayPreferences, OverlayRuntimeStatus } from '@shared/types';
 import type { SimPreferences } from '../../../src/main/sim-service';
@@ -51,15 +50,11 @@ export interface CompanionProps {
   simPrefs: SimPreferences | null;
   onSimPrefsPatch: (patch: Partial<SimPreferences>) => void;
   updateState: UpdateState | null;
-  updateApplyError: string;
+  updateOpenError: string;
   dismissedUpdateKey: string;
   showUpdateErrorBar: boolean;
-  onRepair: () => void;
   onUpdateCheck: () => void;
-  onUpdateDownload: () => void;
-  onUpdateCancel: () => void;
-  onUpdateApply: () => void;
-  onUpdateOpenUrl: (url: string) => void;
+  onUpdateOpenUrl: (url?: string) => void;
   onOpenUpdateNotes?: () => void;
   onDismissUpdate: (key: string) => void;
   onDismissUpdateError: () => void;
@@ -207,7 +202,6 @@ export function Companion(props: CompanionProps) {
     (!liveWinData.canCapture ||
       (captureBackend === 'npcap' && (!npcapReady || !capturerReady)) ||
       (captureBackend === 'etw' && !etwReady));
-  const repair = repairView(props.updateState, props.updateApplyError);
   const assetsIncomplete = Boolean(appInfo?.assetsHealth && !appInfo.assetsHealth.ok);
   const overlayRunning = Boolean(overlayStatus && overlayStatus.mode !== 'idle');
   const overlayAttached = Boolean(overlayStatus?.attached);
@@ -332,9 +326,14 @@ export function Companion(props: CompanionProps) {
         {assetsIncomplete && (
           <div class="st-npcap" role="alert">
             <strong>⚠ 部分图片资源缺失</strong>
-            <div role="status">{repair.hint || '部分头像和图标可能无法显示，可在线补齐。'}</div>
+            <div role="status">部分头像和图标可能无法显示，请检查解压是否完整或前往 GitHub 下载完整便携包。</div>
             <div class="st-row-wrap">
-              <RepairButton {...props} compact />
+              <button class="st-btn sm" onClick={onOpenAppDir}>
+                打开程序目录 ↗
+              </button>
+              <button class="st-btn sm" onClick={() => props.onUpdateOpenUrl()}>
+                前往 GitHub ↗
+              </button>
               <details>
                 <summary style={{ cursor: 'pointer' }}>查看详情</summary>
                 <div>缺少图片目录：{appInfo?.assetsHealth?.missingDirs?.join('、') || '未识别'}</div>
@@ -546,6 +545,13 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
               change={(railEnabled) => onOverlayPrefsPatch({ railEnabled })}
             />
           </Row>
+          <Row title="关闭悬浮窗毛玻璃" hint="减少全屏透明窗口的 GPU 模糊合成占用，高刷游玩更省电">
+            <Toggle
+              label="关闭悬浮窗毛玻璃"
+              checked={overlayPrefs?.disableBackdropBlur ?? false}
+              change={(disableBackdropBlur) => onOverlayPrefsPatch({ disableBackdropBlur })}
+            />
+          </Row>
           <Row title="重置悬浮窗布局" hint="组件找不到或位置错乱时使用。会恢复默认位置和棋盘校准，并重新显示已隐藏的组件">
             <button
               class="btn-ghost"
@@ -561,12 +567,12 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
             <Toggle label="启用战前推演" checked={simEnabled} change={(enabled) => onSimPrefsPatch({ enabled })} />
           </Row>
           {simEnabled && (
-            <Row title="推演次数" hint="次数越多，结果越稳定，计算耗时也越长">
+            <Row title="推演次数" hint="次数越多，结果越稳定（默认 100 遍，支持多核流式秒出首屏）">
               <div class="segmented">
-                {[6, 10, 20].map((n) => (
+                {[10, 20, 50, 100, 200].map((n) => (
                   <button
                     key={n}
-                    class={(simPrefs?.seeds ?? 10) === n ? 'active' : ''}
+                    class={(simPrefs?.seeds ?? 100) === n ? 'active' : ''}
                     onClick={() => onSimPrefsPatch({ seeds: n })}
                   >
                     {n} 遍
@@ -770,7 +776,7 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
       >
         <section class="card settings-card" data-settings="update">
           <div class="settings-card-head">
-            <h2>软件更新与修复</h2>
+            <h2>版本检查</h2>
             <span class="setting-desc" title={appInfo?.spSource}>
               Arknights Live v{appInfo?.version ?? '—'}
               {devFeatures && ' · 开发版'}
@@ -778,20 +784,13 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
             </span>
           </div>
           <UpdateSettingsRow
-            state={props.updateState?.repair ? null : props.updateState}
-            repairBusy={Boolean(props.updateState?.repair && ['checking', 'downloading', 'ready', 'applying'].includes(props.updateState.status))}
-            applyError={props.updateApplyError}
+            state={props.updateState}
+            openError={props.updateOpenError}
             currentVersion={appInfo?.version}
             onCheck={props.onUpdateCheck}
-            onDownload={props.onUpdateDownload}
-            onCancel={props.onUpdateCancel}
-            onApply={props.onUpdateApply}
             onOpenUrl={props.onUpdateOpenUrl}
             onOpenNotes={props.onOpenUpdateNotes}
           />
-          <Row title="修复安装文件" hint={repairView(props.updateState, props.updateApplyError).hint || '检查并补齐缺失或损坏的文件，保留对局记录和设置'}>
-            <RepairButton {...props} />
-          </Row>
         </section>
         <section class="card settings-card" data-settings="about">
           <div class="settings-card-head">
@@ -829,125 +828,62 @@ export function Settings({ children, ...props }: CompanionProps & { children?: C
   );
 }
 
-function RepairButton(props: CompanionProps & { compact?: boolean }) {
-  const { action, label, disabled } = repairView(props.updateState, props.updateApplyError);
-  const click = { repair: props.onRepair, cancel: props.onUpdateCancel, apply: props.onUpdateApply, download: props.onUpdateDownload };
-  return (
-    <button type="button" data-repair class={props.compact ? 'st-btn primary sm' : action === 'apply' ? 'btn-accent' : 'btn-ghost'}
-      disabled={disabled} onClick={click[action]}>
-      {label || (props.compact ? '一键修复' : '检查并修复')}
-    </button>
-  );
-}
-
-function formatUpdateBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 1 : 2)} MB`;
-  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${Math.round(bytes)} B`;
-}
-
 function UpdateSettingsRow({
   state,
-  repairBusy,
-  applyError,
+  openError,
   currentVersion,
   onCheck,
-  onDownload,
-  onCancel,
-  onApply,
   onOpenUrl,
   onOpenNotes,
 }: {
   state: UpdateState | null;
-  repairBusy: boolean;
-  applyError: string;
+  openError: string;
   currentVersion?: string;
   onCheck: () => void;
-  onDownload: () => void;
-  onCancel: () => void;
-  onApply: () => void;
-  onOpenUrl: (url: string) => void;
+  onOpenUrl: (url?: string) => void;
   onOpenNotes?: () => void;
 }) {
   const status = state?.status ?? 'idle';
   const hasNotes = Boolean(onOpenNotes && resolveUpdateNotesMarkdown(state));
   const ver = state?.latestVersion ? `v${state.latestVersion}` : '新版本';
   const cur = currentVersion ? `v${currentVersion}` : state?.currentVersion ? `v${state.currentVersion}` : '当前版本';
-  const sizeHint = state && state.bytesTotal > 0 ? formatUpdateBytes(state.bytesTotal) : '';
   const checkedClock = state?.checkedAt
     ? new Date(state.checkedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
     : '';
 
-  let hint = `${cur} · 支持腾讯云 COS + Cloudflare R2 在线增量更新`;
+  let hint = `${cur} · 仅只读检查 GitHub Releases，有新版本提醒前往手动更新（已禁用自动下载与覆盖）`;
   if (status === 'checking') {
-    hint = '正在检查新版本…';
+    hint = '正在查询 GitHub Releases 新版本…';
   } else if (status === 'up-to-date') {
     hint = `已是最新版本（${cur}）${checkedClock ? ` · ${checkedClock} 已检查` : ''}`;
   } else if (status === 'available') {
     const firstNote = state?.releaseNotes?.[0] ? ` · ${state.releaseNotes[0]}` : '';
-    hint = `发现新版本 ${ver}${sizeHint ? `（增量 ${sizeHint}）` : ''}${firstNote}`;
-  } else if (status === 'downloading') {
-    const done = state && state.bytesTotal > 0 ? ` · ${formatUpdateBytes(state.bytesDone)} / ${sizeHint}` : '';
-    const src = state?.activeSourceLabel ? ` · ${state.activeSourceLabel}` : '';
-    hint = `正在下载 ${ver}（${state?.percent ?? 0}%${done}${src}）`;
-  } else if (status === 'ready') {
-    hint = applyError || state?.deferredReason || `${ver} 已下载就绪，重启后自动完成增量替换`;
-  } else if (status === 'full-required') {
-    hint = applyError || `${ver}：${state?.fullRequiredReason || '需要下载新版完整便携包'}`;
-  } else if (status === 'applying') {
-    hint = '正在启动更新程序并退出…';
+    hint = openError || `发现新版本 ${ver}${firstNote}（请前往 GitHub 手动下载）`;
   } else if (status === 'error') {
-    hint = state?.error ? `检查/下载失败：${state.error}` : '检查更新失败，请稍后重试';
+    hint = state?.error ? `检查失败：${state.error}` : '检查更新失败，请稍后重试';
   }
 
   return (
-    <Row title="软件更新" hint={hint}>
+    <Row title="GitHub 版本提醒" hint={hint}>
       {status === 'available' && (
-        <button type="button" class="btn-accent" data-update-download onClick={onDownload}>
-          立即更新
+        <button type="button" class="btn-accent" data-update-open onClick={() => onOpenUrl(state?.releaseUrl)}>
+          前往 GitHub 更新 ↗
         </button>
       )}
-      {status === 'downloading' && (
-        <button type="button" class="btn-ghost" data-update-cancel onClick={onCancel}>
-          取消下载
-        </button>
-      )}
-      {status === 'ready' && (
-        <button type="button" class="btn-accent" data-update-apply onClick={onApply}>
-          重启并更新
-        </button>
-      )}
-      {status === 'full-required' && (
-        <>
-          {state?.portableZip?.url && (
-            <button type="button" class="btn-accent" onClick={() => onOpenUrl(state.portableZip!.url)}>
-              国内高速下载 ↗
-            </button>
-          )}
-          {state?.portableZip?.fallbackUrl && (
-            <button type="button" class="btn-ghost" onClick={() => onOpenUrl(state.portableZip!.fallbackUrl!)}>
-              GitHub ↗
-            </button>
-          )}
-        </>
-      )}
-      {hasNotes && status !== 'downloading' && status !== 'applying' && (
+      {hasNotes && (
         <button type="button" class="btn-ghost" data-update-notes onClick={onOpenNotes}>
           更新公告
         </button>
       )}
-      {status !== 'downloading' && status !== 'applying' && (
-        <button
-          type="button"
-          class="btn-ghost"
-          data-update-check
-          disabled={repairBusy || status === 'checking'}
-          onClick={onCheck}
-        >
-          {status === 'checking' ? '检查中…' : '检查更新'}
-        </button>
-      )}
+      <button
+        type="button"
+        class="btn-ghost"
+        data-update-check
+        disabled={status === 'checking'}
+        onClick={onCheck}
+      >
+        {status === 'checking' ? '检查中…' : '检查更新'}
+      </button>
     </Row>
   );
 }

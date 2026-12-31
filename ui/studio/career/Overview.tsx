@@ -95,31 +95,39 @@ const columns: Array<[SortKey, string]> = [
 function StrategySection({ rows, current, filter }: { rows: Match[]; current: string; filter: (name: string) => void }) {
   const [sort, setSort] = useState<{ key: SortKey; dir: 1 | -1 }>({ key: 'total', dir: -1 });
   const [open, setOpen] = useState(false);
-  const list = [...new Set(rows.map((r) => r.strategy).filter((s) => s && s !== '未知'))].map((name) => {
-    const matches = rows.filter((r) => r.strategy === name);
-    const wr = rate(matches);
-    const local = matches.filter((m) => m.file);
-    return {
-      name,
-      total: matches.length,
-      wr,
-      win_rate: wr.value ?? 0,
-      local: local.length,
-      spent: avgOf(matches, 'spent').avg,
-      leaks: avgOf(local, 'leaks').avg,
-      cover: avgOf(local, 'cover').avg,
-      boss14: avgOf(local, 'boss14').avg,
-      boss15: avgOf(local, 'boss15').avg,
-      refresh: avgOf(local, 'refresh').avg,
-    };
-  });
-  list.sort((a, b) => {
-    if (sort.key === 'strategy') return sort.dir * a.name.localeCompare(b.name, 'zh-CN');
-    const va = a[sort.key] ?? -1,
-      vb = b[sort.key] ?? -1;
-    if (va !== vb) return sort.dir * (va - vb);
-    return b.total - a.total;
-  });
+  const items = useMemo(
+    () =>
+      [...new Set(rows.map((r) => r.strategy).filter((s) => s && s !== '未知'))].map((name) => {
+        const matches = rows.filter((r) => r.strategy === name);
+        const wr = rate(matches);
+        const local = matches.filter((m) => m.file);
+        return {
+          name,
+          total: matches.length,
+          wr,
+          win_rate: wr.value ?? 0,
+          local: local.length,
+          spent: avgOf(matches, 'spent').avg,
+          leaks: avgOf(local, 'leaks').avg,
+          cover: avgOf(local, 'cover').avg,
+          boss14: avgOf(local, 'boss14').avg,
+          boss15: avgOf(local, 'boss15').avg,
+          refresh: avgOf(local, 'refresh').avg,
+        };
+      }),
+    [rows],
+  );
+  const list = useMemo(() => {
+    const sorted = [...items];
+    sorted.sort((a, b) => {
+      if (sort.key === 'strategy') return sort.dir * a.name.localeCompare(b.name, 'zh-CN');
+      const va = a[sort.key] ?? -1,
+        vb = b[sort.key] ?? -1;
+      if (va !== vb) return sort.dir * (va - vb);
+      return b.total - a.total;
+    });
+    return sorted;
+  }, [items, sort]);
   const shown = open ? list : list.slice(0, FOLD_TOP);
   const row = (r: (typeof list)[number]) => {
     const low = isLow(r.local);
@@ -222,23 +230,46 @@ function StrategySection({ rows, current, filter }: { rows: Match[]; current: st
 }
 
 function CovenantSection({ rows }: { rows: Match[] }) {
-  const withBonds = rows.filter((m) => m.bonds.length > 0).length;
-  const list = [...new Map(rows.flatMap((m) => m.bonds).map((b) => [b.name, b])).values()]
-    .map((b) => {
-      const matches = rows.filter((m) => m.bonds.some((x) => x.name === b.name));
-      const stacks = matches.flatMap((m) =>
-        m.bonds.filter((x) => x.name === b.name && x.stack != null && x.stack > 0).map((x) => x.stack!),
-      );
-      return {
-        ...b,
-        count: matches.length,
-        rate: withBonds ? matches.length / withBonds : 0,
-        stacking: stacks.length > 0,
-        avg: stacks.length ? sum(stacks) / stacks.length : null,
-        max: stacks.length ? Math.max(...stacks) : null,
-      };
-    })
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+  const list = useMemo(() => {
+    let withBonds = 0;
+    const byName = new Map<
+      string,
+      { bond: Match['bonds'][number]; count: number; stackSum: number; stackCount: number; stackMax: number }
+    >();
+    for (const m of rows) {
+      if (!m.bonds.length) continue;
+      withBonds++;
+      const seen = new Set<string>();
+      for (const b of m.bonds) {
+        let entry = byName.get(b.name);
+        if (!entry) {
+          entry = { bond: b, count: 0, stackSum: 0, stackCount: 0, stackMax: -Infinity };
+          byName.set(b.name, entry);
+        } else {
+          entry.bond = b;
+        }
+        if (!seen.has(b.name)) {
+          seen.add(b.name);
+          entry.count++;
+        }
+        if (b.stack != null && b.stack > 0) {
+          entry.stackSum += b.stack;
+          entry.stackCount++;
+          if (b.stack > entry.stackMax) entry.stackMax = b.stack;
+        }
+      }
+    }
+    return [...byName.values()]
+      .map(({ bond, count, stackSum, stackCount, stackMax }) => ({
+        ...bond,
+        count,
+        rate: withBonds ? count / withBonds : 0,
+        stacking: stackCount > 0,
+        avg: stackCount ? stackSum / stackCount : null,
+        max: stackCount ? stackMax : null,
+      }))
+      .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, 'zh-CN'));
+  }, [rows]);
   const layers = (stacking: boolean, v: number | null) =>
     stacking && v != null ? (
       <>
@@ -292,26 +323,41 @@ function OperatorSection({ rows }: { rows: Match[] }) {
   const [tab, setTab] = useState<'win' | 'pick'>('win');
   const [open, setOpen] = useState({ win: false, pick: false });
   const winList = useMemo(() => {
-    const ops = new Map<string, { name: string; av: string; picks: number; wins: number; elite: number }>();
+    const ops = new Map<string, { name: string; av: string; picks: number; wins: number; losses: number; elite: number }>();
     for (const m of rows) {
       const seen = new Set<string>();
       for (const u of m.units) {
         const key = u.av || u.name;
         if (seen.has(key)) continue;
         seen.add(key);
-        const e = ops.get(key) ?? { name: u.name.replace(/^精锐/, ''), av: u.av, picks: 0, wins: 0, elite: 0 };
+        const e = ops.get(key) ?? { name: u.name.replace(/^精锐/, ''), av: u.av, picks: 0, wins: 0, losses: 0, elite: 0 };
         e.picks++;
         if (m.result === 'win') e.wins++;
+        else if (m.result === 'loss') e.losses++;
         if (u.elite) e.elite++;
         ops.set(key, e);
       }
     }
     return [...ops.values()]
       .filter((o) => o.picks >= MIN_OPERATOR_PICKS)
-      .map((o) => ({ ...o, wr: o.wins / o.picks }))
+      .map((o) => {
+        const decided = o.wins + o.losses;
+        const rateVal = decided ? o.wins / decided : null;
+        const color =
+          decided < 3
+            ? 'var(--muted)'
+            : (rateVal ?? 0) >= 0.65
+              ? 'var(--accent)'
+              : (rateVal ?? 0) >= 0.55
+                ? 'var(--win)'
+                : (rateVal ?? 0) < 0.35
+                  ? 'var(--loss)'
+                  : 'var(--text)';
+        return { ...o, wr: o.wins / o.picks, color };
+      })
       .sort((a, b) => b.wr - a.wr || b.picks - a.picks || a.name.localeCompare(b.name, 'zh-CN'));
   }, [rows]);
-  const local = rows.filter((m) => m.grabs);
+  const local = useMemo(() => rows.filter((m) => m.grabs), [rows]);
   const pickList = useMemo(() => {
     const ops = new Map<string, { name: string; av: string; seen: number; grabbed: number }>();
     for (const m of local)
@@ -331,7 +377,7 @@ function OperatorSection({ rows }: { rows: Match[] }) {
           b.seen - a.seen ||
           a.name.localeCompare(b.name, 'zh-CN'),
       );
-  }, [rows]);
+  }, [local]);
   const avatar = (av: string) => window.api?.assetsBase + '/operator-avatars/' + encodeURIComponent(av) + '.png';
   const top = <T,>(items: T[], key: 'win' | 'pick', row: (x: T) => preact.JSX.Element) => {
     const shown = open[key] ? items : items.slice(0, LIST_TOP);
@@ -354,7 +400,7 @@ function OperatorSection({ rows }: { rows: Match[] }) {
   };
   const winBody = winList.length ? (
     top(winList, 'win', (op) => {
-      const col = rate(rows.filter((m) => m.units.some((u) => (u.av || u.name) === (op.av || op.name)))).color;
+      const col = op.color;
       return (
         <div
           class="op-wr-row"

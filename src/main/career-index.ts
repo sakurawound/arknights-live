@@ -64,10 +64,13 @@ export class CareerIndex {
   }
 }
 
+const DEFAULT_REVIEW_IDLE_MS = 180_000;
+
 type Replies = { review: MatchReview; meta: MatchReview['meta']; history: LocalHistorySummary };
 // Keep per-file analysis off Electron's UI / capture event loop, including during guide export.
 export class ReviewReader {
   private worker?: Worker;
+  private idleTimer?: NodeJS.Timeout;
   private serial = 0;
   private requests = new Map<number, { resolve: (data: any) => void; reject: (err: Error) => void }>();
   constructor(
@@ -75,8 +78,25 @@ export class ReviewReader {
     private dir: string,
     private assets: string,
     private cacheDir: string,
+    private idleMs = DEFAULT_REVIEW_IDLE_MS,
   ) {}
+  private clearIdleTimer() {
+    if (this.idleTimer) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+  }
+  private scheduleIdleReclaim() {
+    this.clearIdleTimer();
+    if (!this.worker || this.requests.size > 0 || !(this.idleMs > 0)) return;
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = undefined;
+      if (this.requests.size === 0 && this.worker) this.stop();
+    }, this.idleMs);
+    this.idleTimer.unref?.();
+  }
   stop() {
+    this.clearIdleTimer();
     const worker = this.worker;
     this.worker = undefined;
     if (worker) void worker.terminate();
@@ -87,6 +107,7 @@ export class ReviewReader {
     const file = path.resolve(target);
     if (path.dirname(file) !== path.resolve(this.dir) || !file.endsWith('.jsonl') || !fs.lstatSync(file).isFile())
       throw new Error('请选择本地对局记录');
+    this.clearIdleTimer();
     if (!this.worker) {
       const worker = new Worker(path.join(__dirname, 'review-worker.js'), {
         workerData: { root: this.root, dir: this.dir, assets: this.assets, cacheDir: this.cacheDir },
@@ -98,6 +119,7 @@ export class ReviewReader {
         this.requests.delete(id);
         if (error) task.reject(new Error(error));
         else task.resolve(data);
+        if (this.requests.size === 0) this.scheduleIdleReclaim();
       });
       const cleanup = () => {
         if (this.worker === worker) this.stop();

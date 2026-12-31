@@ -163,7 +163,7 @@ export function BoardProjectionLayer({
 
         {/* 悬停敌情/悬赏怪高对比路径（粗黑外描边 + 高饱和实心核 + 白色流动虚线 + 方向箭头 + 起止点标） */}
         {routes.map((r, idx) => {
-          const stroke = r.isBounty ? '#fbbf24' : r.motion === 'fly' ? '#22d3ee' : '#ff3b5c';
+          const stroke = r.isBoss || r.isBounty ? '#fbbf24' : r.motion === 'fly' ? '#22d3ee' : '#ff3b5c';
           return (
             <g key={`route-${idx}`}>
               {r.segments.map((seg, si) => {
@@ -267,7 +267,7 @@ export function BoardProjectionLayer({
             left: '50%',
             transform: 'translateX(-50%)',
             background: 'rgba(10, 14, 20, var(--ov-panel-alpha, 0.92))',
-            border: `1.5px solid ${routes[0].isBounty ? '#fbbf24' : '#ff3b5c'}`,
+            border: `1.5px solid ${routes[0].isBoss || routes[0].isBounty ? '#fbbf24' : '#ff3b5c'}`,
             boxShadow: '0 4px 16px rgba(0,0,0,calc(0.65 * var(--ov-panel-alpha, 1)))',
             borderRadius: '5px',
             padding: '4px 12px',

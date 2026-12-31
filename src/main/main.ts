@@ -41,7 +41,7 @@ import {
   saveVideoPreferences,
   VideoPreferences,
 } from '../live/video-prefs';
-import { loadTerrainMap, loadRouteData } from './maps';
+import { loadOperatorRanges, loadTerrainMap, loadRouteData } from './maps';
 import { ComputeRegistry } from './plugins/compute';
 import { resolveSimIdlePolicy, SimService, SimWorkerHostClient, type SimViewState } from './sim-service';
 import { FrameStream, ReplayController } from './replay-controller';
@@ -59,8 +59,9 @@ import { CareerIndex, listCareerRecords, ReviewReader } from './career-index';
 import { normalizeStudioPrefs, studioDefaults, type StudioPrefs } from './studio-prefs';
 import { extractVideoFrame, getVideoMeta, localImageToFileUrl } from './video-frames';
 import {
+  DEFAULT_GITHUB_RELEASES_PAGE_URL,
   UpdaterService,
-  isAllowedUpdateUrl,
+  isAllowedGitHubReleaseUrl,
 } from './updater';
 import {
   AppEventTracker,
@@ -78,7 +79,7 @@ let pluginManager: PluginManager | null = null;
 const appEventTracker = new AppEventTracker();
 let updaterService: UpdaterService | null = null;
 let autoUpdateTimer: NodeJS.Timeout | null = null;
-let applyingUpdate = false;
+const applyingUpdate = false;
 let studioPrefs = studioDefaults;
 const ROOT = path.resolve(__dirname, '..', '..');
 let appPaths: AppPaths = resolveAppPaths({
@@ -158,6 +159,7 @@ let overlayController: OverlayController | null = null;
 let guideService: GuideService | null = null;
 type StudioSource = 'live' | 'replay';
 let studioSource: StudioSource = 'live';
+let baseSimHost: SimWorkerHostClient | null = null;
 let simHost: ComputeRegistry;
 let liveSimService: SimService;
 let replaySimService: SimService;
@@ -325,7 +327,6 @@ function createWindow(): void {
   });
   win.loadFile(path.join(appPaths.uiDir, 'studio', 'index.html'));
   win.on('show', () => syncSimHostLifecycle());
-  win.on('hide', () => syncSimHostLifecycle());
   win.on('restore', () => syncSimHostLifecycle());
   win.on('minimize', () => {
     if (!isAutomatedShot && tray && win && !win.isDestroyed()) {
@@ -378,6 +379,7 @@ function createWindow(): void {
       hotkeysSuspendedForRecording = false;
       syncManagedHotkeys();
     }
+    syncSimHostLifecycle();
   });
   win.on('closed', () => {
     if (hotkeysSuspendedForRecording) {
@@ -416,6 +418,12 @@ function syncSimHostLifecycle(): void {
     replayVisible: winVisible && studioMode === 'replay' && studioSource === 'replay' && Boolean(replay?.hasRecord?.()),
   });
   simHost.setIdlePolicy(policy);
+}
+
+function maybePrewarmSim(gameVersion = 'V3_1_1'): void {
+  if (isAutomatedShot || forceQuit || !baseSimHost || !liveSimService?.preferences.enabled) return;
+  if (baseSimHost.running) return;
+  baseSimHost.prewarm(gameVersion);
 }
 
 function studioPipeline() {
@@ -481,12 +489,19 @@ function broadcastReplay(force = false, preserveView = false, full = false): voi
 }
 
 function resetLiveEngine(): void {
-  liveStream = new FrameStream(new LiveEngine(chess, 4, false), liveSimService);
+  liveStream = new FrameStream(new LiveEngine(chess, 4, false, { stepSnapshotMode: 'meta' }), liveSimService);
+  lastLiveBroadcastRev = -1;
+  lastLiveBroadcastStatusSig = '';
+  lastLiveBroadcastReminderSig = '';
   liveSimService.reset();
   appEventTracker.reset();
 }
 
 let lastLiveSummary = '';
+let lastLiveBroadcastRev = -1;
+let lastLiveBroadcastListening = false;
+let lastLiveBroadcastStatusSig = '';
+let lastLiveBroadcastReminderSig = '';
 function sendLiveStatus(force = false): void {
   const summary = liveSummary();
   const signature = JSON.stringify(summary.liveMeta);
@@ -496,11 +511,33 @@ function sendLiveStatus(force = false): void {
 
 function broadcastLive(force = false, full = false): void {
   const { engine } = liveStream;
-  liveStream.settle();
+  const settled = liveStream.settle();
+  const rev = liveStream.revision;
+  const listeningNow = live !== null;
+  const statusSig = liveStatus
+    ? `${liveStatus.phase}:${liveStatus.frames}:${liveStatus.message ?? ''}:${liveStatus.captureWarning ?? ''}`
+    : '';
+  const reminder = moduleReminders.current();
+  const reminderSig = reminder ? `${reminder.stage}:${reminder.expiresAt}` : '';
+  if (
+    !force &&
+    !full &&
+    !settled &&
+    rev === lastLiveBroadcastRev &&
+    listeningNow === lastLiveBroadcastListening &&
+    statusSig === lastLiveBroadcastStatusSig &&
+    reminderSig === lastLiveBroadcastReminderSig
+  ) {
+    return;
+  }
+  lastLiveBroadcastRev = rev;
+  lastLiveBroadcastListening = listeningNow;
+  lastLiveBroadcastStatusSig = statusSig;
+  lastLiveBroadcastReminderSig = reminderSig;
   const state = engine.snapshot();
   if (live || studioSource === 'live') {
     overlayController?.updateFrame({
-      state, listening: live !== null, live: liveStatus, moduleReminder: moduleReminders.current(),
+      state, listening: listeningNow, live: liveStatus, moduleReminder: reminder,
     });
   }
   if (live) {
@@ -665,7 +702,6 @@ function finishLive(): void {
   live = null;
   liveStartTask = null;
   liveStartedAt = 0;
-  updaterService?.clearDeferredReason();
   if (liveTimer) clearInterval(liveTimer);
   liveTimer = null;
   syncManagedHotkeys();
@@ -1098,7 +1134,8 @@ app.whenReady().then(() => {
   const calibrationFile = calibrationEnv
     ? path.resolve(calibrationEnv)
     : path.join(appPaths.writableRoot, 'sim-calibration.jsonl');
-  simHost = new ComputeRegistry(new SimWorkerHostClient(simBaseOptions), {
+  baseSimHost = new SimWorkerHostClient(simBaseOptions);
+  simHost = new ComputeRegistry(baseSimHost, {
     createExact: path.relative(appPaths.spRoot, builtinRoot) ? () => new SimWorkerHostClient({
       hostScript: appPaths.simWorkerHostScript, spRoot: builtinRoot, onLog: simBaseOptions.onLog,
     }) : undefined,
@@ -1107,6 +1144,12 @@ app.whenReady().then(() => {
       replaySimService.invalidateEngineResults();
     },
   });
+  if (!isAutomatedShot) {
+    const prewarmTimer = setTimeout(() => {
+      maybePrewarmSim('V3_1_1');
+    }, 1500);
+    prewarmTimer.unref?.();
+  }
   liveSimService = new SimService({
     ...simBaseOptions, sharedHost: simHost, priority: 'high',
     ...(calibrationEnabled ? {
@@ -1233,6 +1276,7 @@ app.whenReady().then(() => {
       (rows, done) => sendStudio('career:progress', { rows, done }), reset === true));
   ipcMain.handle('maps:get', (_e, levelId: unknown, stage: unknown) => loadTerrainMap(appPaths.assetsDir, levelId, stage));
   ipcMain.handle('maps:routes', () => loadRouteData(appPaths.appRoot));
+  ipcMain.handle('maps:operator-ranges', () => loadOperatorRanges(appPaths.spRoot || appPaths.appRoot));
   ipcMain.handle('studio:source:set', (_e, source: StudioSource) => setStudioSource(source));
   ipcMain.handle('sim:get', (e) => pipelineFor(e).sim.current);
   ipcMain.handle('sim:run', (e, req?: { seat?: number; targetRound?: number; seeds?: number; force?: boolean }) => {
@@ -1763,6 +1807,7 @@ app.whenReady().then(() => {
     broadcastLive(true, true);
     if (!isAutomatedShot) overlayController?.start(opts.hwnd, opts.title);
     syncSimHostLifecycle();
+    maybePrewarmSim('V3_1_1');
     liveTimer = setInterval(() => health.measure('live-broadcast', broadcastLive), 60);
     session.on('prematch', ({ frames: pmFrames }: { frames?: Frame[] }) => {
       if (live !== session || !Array.isArray(pmFrames) || !pmFrames.length) return;
@@ -1771,6 +1816,7 @@ app.whenReady().then(() => {
       moduleReminders = new ModuleReminderTracker();
       for (const pf of pmFrames) liveStream.pushFrame(pf);
       broadcastLive(true);
+      maybePrewarmSim(liveStream.engine.current.gameVersion || 'V3_1_1');
     });
     session.on('prematch-clear', () => {
       if (live !== session || liveStream.engine.current.round > 0) return;
@@ -2003,10 +2049,7 @@ app.whenReady().then(() => {
     }
   });
 
-  const rawUpdateUrls = process.env.AK_UPDATE_LATEST_URL?.trim() || process.env.AK_UPDATE_URL?.trim();
-  const updateLatestUrls = rawUpdateUrls
-    ? rawUpdateUrls.split(',').map((s) => s.trim()).filter(Boolean)
-    : undefined;
+  const rawUpdateUrl = process.env.AK_UPDATE_API_URL?.trim() || process.env.AK_UPDATE_URL?.trim();
   const clearAutoUpdateTimer = () => {
     if (autoUpdateTimer) {
       clearTimeout(autoUpdateTimer);
@@ -2015,28 +2058,7 @@ app.whenReady().then(() => {
   };
   updaterService = new UpdaterService({
     currentVersion: readPackageVersion(),
-    electronVersion: process.versions.electron || '0.0.0',
-    isPackaged: appPaths.isPackaged,
-    resourcesDir: appPaths.runtimeRoot,
-    manifestFile: appPaths.manifestFile,
-    updatesDir: appPaths.updatesDir,
-    updaterExe: appPaths.updaterExe,
-    restartExe: process.execPath,
-    logsDir: appPaths.logsDir,
-    latestUrls: updateLatestUrls,
-    isLiveActive: () => Boolean(live),
-    quitApp: () => {
-      applyingUpdate = true;
-      forceQuit = true;
-      closingConfirmed = true;
-      clearAutoUpdateTimer();
-      if (tray && !tray.isDestroyed()) tray.destroy();
-      tray = null;
-      overlayController?.dispose();
-      careerIndex.stop();
-      disposePipelines(true);
-      app.quit();
-    },
+    apiUrl: rawUpdateUrl || undefined,
     log: appLogger.scoped('updater'),
   });
   updaterService.on('state', (st) => {
@@ -2048,35 +2070,15 @@ app.whenReady().then(() => {
     clearAutoUpdateTimer();
     return updaterService?.checkForUpdates() ?? null;
   });
-  ipcMain.handle('updater:repair', () => {
-    clearAutoUpdateTimer();
-    return updaterService?.repairInstallation() ?? null;
-  });
-  ipcMain.handle('updater:download', () => {
-    clearAutoUpdateTimer();
-    return updaterService?.downloadUpdate() ?? null;
-  });
-  ipcMain.handle('updater:cancel', () => {
-    updaterService?.cancelDownload();
-    return updaterService?.getState() ?? null;
-  });
-  ipcMain.handle('updater:apply', () => updaterService?.applyAndRestart() ?? { ok: false, reason: '更新服务未就绪' });
   ipcMain.handle('updater:open-url', async (_e, url: unknown) => {
-    if (typeof url !== 'string' || !isAllowedUpdateUrl(url)) return false;
-    const normalized = url.trim();
-    const portable = updaterService?.getState().portableZip;
-    const allowed = new Set(
-      [portable?.url, portable?.fallbackUrl]
-        .filter((u): u is string => typeof u === 'string' && u.trim().length > 0)
-        .map((u) => u.trim()),
-    );
-    if (!allowed.has(normalized)) return false;
-    await shell.openExternal(normalized);
+    const candidate = typeof url === 'string' && url.trim() ? url.trim() : updaterService?.getState().releaseUrl || DEFAULT_GITHUB_RELEASES_PAGE_URL;
+    if (!isAllowedGitHubReleaseUrl(candidate)) return false;
+    await shell.openExternal(candidate);
     return true;
   });
 
-  // 打包发行版（或显式配置测试源时）启动后静默检查一次更新，失败不打扰；开发态默认不主动联网。
-  if (!isAutomatedShot && (appPaths.isPackaged || Boolean(rawUpdateUrls))) {
+  // 打包发行版（或显式配置测试源时）启动后只读静默检查一次 GitHub Releases，失败不打扰；绝不自动下载或覆盖文件。
+  if (!isAutomatedShot && (appPaths.isPackaged || Boolean(rawUpdateUrl))) {
     autoUpdateTimer = setTimeout(() => {
       autoUpdateTimer = null;
       if (applyingUpdate || forceQuit) return;
@@ -2126,7 +2128,6 @@ app.on('will-quit', () => {
     clearTimeout(autoUpdateTimer);
     autoUpdateTimer = null;
   }
-  updaterService?.cancelDownload();
   pluginManager?.flushRegistrySave();
   careerIndex.stop();
   clearHotkeyRetry();

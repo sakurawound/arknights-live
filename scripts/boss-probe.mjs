@@ -269,3 +269,44 @@ export function createBossProbe(mods, raw, pid, onChange) {
   }
   return { attach, rows, get failures() { return failures; } };
 }
+
+/** 合并两枚并行 Boss 种子的限伤探针行（与单实例双种子采集等价，保留 seed 1 时间轴波形）。 */
+export function mergeBossProbeRows(seed1Rows = [], seed2Rows = []) {
+  const timelinesByUid = new Map();
+  for (const r of seed1Rows) {
+    if (r?.timeline && !timelinesByUid.has(r.uid)) timelinesByUid.set(r.uid, r.timeline);
+  }
+  const cappedSkills = new Set();
+  for (const r of [...seed1Rows, ...seed2Rows]) {
+    if (r && r.count > 0) cappedSkills.add(`${r.uid}:${r.skill}`);
+  }
+  const merged = new Map();
+  const ingest = (r, isSeed1) => {
+    if (!r) return;
+    const key = `${r.uid}:${r.skill}`;
+    const isCapped = r.count > 0;
+    if (!isCapped && cappedSkills.has(key)) return;
+    const group = isCapped ? `${key}:${r.cause}` : key;
+    const prev = merged.get(group);
+    if (!prev) {
+      merged.set(group, { ...r, ...(timelinesByUid.has(r.uid) ? { timeline: timelinesByUid.get(r.uid) } : {}) });
+      return;
+    }
+    const nextCount = (prev.count || 0) + (r.count || 0);
+    const nextLoss = (prev.loss || 0) + (r.loss || 0);
+    const pickNew = r.peak > prev.peak;
+    const baseRow = pickNew ? r : prev;
+    const timeline = timelinesByUid.get(r.uid) ?? (isSeed1 ? r.timeline : prev.timeline);
+    merged.set(group, {
+      ...baseRow,
+      count: nextCount,
+      loss: nextLoss,
+      ...(timeline ? { timeline } : {}),
+    });
+  };
+  for (const r of seed1Rows) ingest(r, true);
+  for (const r of seed2Rows) ingest(r, false);
+  return [...merged.values()].sort(
+    (a, b) => (b.count > 0 ? 1 : 0) - (a.count > 0 ? 1 : 0) || b.peak - a.peak || a.uid - b.uid,
+  );
+}
